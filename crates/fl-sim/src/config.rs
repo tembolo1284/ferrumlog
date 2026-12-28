@@ -5,7 +5,8 @@
 /// These exist to prove that the checker can catch real bugs. The first
 /// two break the rule that a node's state must be on disk before it
 /// tells anyone about it. The third breaks the rule that the state
-/// machine is rebuilt from the log.
+/// machine is rebuilt from the log. The fourth takes away what lets the
+/// state machine recognize a batch it has already stored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bug {
     /// Never sync the log. A crash loses every entry the node held.
@@ -17,6 +18,9 @@ pub enum Bug {
     /// restarted node then applies the log from the start on top of state
     /// that already holds it.
     KeepStateMachine,
+    /// Propose a producer's batch without its stamp, as if producers did
+    /// not exist. A batch that is sent again is then stored again.
+    DropStamp,
 }
 
 /// Settings for one run. Rates are probabilities between 0 and 1.
@@ -57,6 +61,10 @@ pub struct SimConfig {
     /// in the state machine. Off by default, which keeps every run the
     /// same as before the state machine was part of the simulator.
     pub topic: bool,
+    /// Producers that number their batches and send a batch again when
+    /// no answer comes. They write to the topic next to the ordinary
+    /// clients. 0 by default, which leaves a run as it was without them.
+    pub producers: u64,
     /// A mistake to inject, or `None` for a correct driver.
     pub bug: Option<Bug>,
     /// Keep the last few hundred events and attach them to a violation.
@@ -82,6 +90,7 @@ impl SimConfig {
             propose_rate: 0.3,
             clock_skew: 0.05,
             topic: false,
+            producers: 0,
             bug: None,
             trace: false,
         }
@@ -130,6 +139,14 @@ impl SimConfig {
         self
     }
 
+    /// The same run with a topic and this many producers writing to it.
+    #[must_use]
+    pub fn with_producers(mut self, producers: u64) -> Self {
+        self.producers = producers;
+        self.topic = true;
+        self
+    }
+
     /// The same run with a deliberate mistake in the driver.
     #[must_use]
     pub fn with_bug(mut self, bug: Bug) -> Self {
@@ -148,6 +165,10 @@ impl SimConfig {
         assert!(
             self.max_delay >= self.min_delay,
             "max_delay is below min_delay"
+        );
+        assert!(
+            self.producers == 0 || self.topic,
+            "producers need a topic to write to"
         );
         assert!(self.max_downtime >= 1, "max_downtime must be at least 1");
         assert!(

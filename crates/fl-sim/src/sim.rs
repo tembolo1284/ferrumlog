@@ -4,11 +4,17 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 
-use fl_broker::TopicState;
+use fl_broker::{Applied, Error as BrokerError, IdempotentProduce, Rejection, TopicState};
 use fl_raft::{Config, HardState, MemLog, Message, Node, ProposeError};
-use fl_types::{LogId, LogIndex, Membership, NodeId};
+use fl_types::{
+    Command, LogId, LogIndex, Membership, NodeId, Offset, ProducerEpoch, ProducerId, ProducerStamp,
+    Sequence, Timestamp,
+};
 
-use crate::checker::{client_command, topic_command, Checker, Violation, ViolationKind};
+use crate::checker::{
+    client_command, client_records, topic_command, Checker, Violation, ViolationKind, SIM_TOPIC,
+};
+use crate::client::{Batch, Call, Event, Packet, Producer, Reply, Request, CALL_TIMEOUT};
 use crate::config::{Bug, SimConfig};
 use crate::log::SimLog;
 use crate::rng::Rng;
@@ -52,6 +58,17 @@ pub struct Report {
     /// Records in the clients' topic at the end. Always 0 in a run
     /// without a topic, where the state machine turns every append away.
     pub records: u64,
+    /// Batches producers sent. Each one counts once, however often it
+    /// had to be sent.
+    pub batches: u64,
+    /// Times a producer sent a batch again.
+    pub resends: u64,
+    /// Times a batch that was already stored arrived again and was
+    /// recognized, so that nothing was stored for it.
+    pub repeats: u64,
+    /// Times a producer registered. More than one per producer means
+    /// some were told their epoch was out of date and registered again.
+    pub registrations: u64,
     /// A hash of the committed log and the counters above. Two runs with
     /// the same configuration always produce the same fingerprint.
     pub fingerprint: u64,
@@ -77,6 +94,15 @@ pub fn run(config: SimConfig) -> Result<Report, Violation> {
                 .unwrap_or_else(|| "a node panicked".to_string());
             Err(sim.stamp(Violation::new(ViolationKind::NodePanicked, message)))
         }
+    }
+}
+
+/// The stamp a producer puts on its batch.
+fn stamp(handle: (ProducerId, ProducerEpoch), sequence: Sequence) -> ProducerStamp {
+    ProducerStamp {
+        producer: handle.0,
+        epoch: handle.1,
+        sequence,
     }
 }
 
@@ -116,7 +142,41 @@ struct Slot {
 
 struct Pending {
     id: LogId,
-    number: u64,
+    waiter: Waiter,
+}
+
+/// Who gets told when a pending entry is committed.
+#[derive(Clone, Copy)]
+enum Waiter {
+    /// An ordinary client's proposal with this number.
+    Proposal(u64),
+    /// A producer's call.
+    Call { call: u64, producer: usize },
+}
+
+/// The producer's most recent batch in the clients' topic, and where it
+/// is. This is what a registration reports back.
+fn progress(state: &TopicState, id: ProducerId) -> Option<(Sequence, Offset)> {
+    let info = state.producer(id)?;
+    let topic = state.topic_id(SIM_TOPIC)?;
+    let row = info.topics.iter().find(|row| row.topic == topic)?;
+    Some((row.last_sequence, row.last_base_offset))
+}
+
+/// Turns what the state machine did with a producer's entry into the
+/// answer the producer gets.
+fn answer(applied: Option<Applied>, last: Option<(Sequence, Offset)>) -> Reply {
+    match applied {
+        Some(Applied::Appended { base_offset, .. } | Applied::Duplicate { base_offset, .. }) => {
+            Reply::Stored {
+                offset: base_offset,
+            }
+        }
+        Some(Applied::ProducerReady { id, epoch }) => Reply::Registered { id, epoch, last },
+        Some(Applied::Rejected(Rejection::ProducerFenced { .. })) => Reply::Fenced,
+        Some(other) => Reply::Refused(format!("{other:?}")),
+        None => Reply::Refused("the entry is not in the committed log".to_string()),
+    }
 }
 
 struct Envelope {
@@ -169,6 +229,12 @@ struct Stats {
     proposals: u64,
     accepted: u64,
     acknowledged: u64,
+    batches: u64,
+    resends: u64,
+    /// Batches a leader recognized from its own state, without proposing
+    /// anything.
+    known_repeats: u64,
+    registrations: u64,
 }
 
 struct Sim {
@@ -182,6 +248,11 @@ struct Sim {
     partition: Option<Partition>,
     checker: Checker,
     stats: Stats,
+    producers: Vec<Producer>,
+    /// The network between producers and nodes, by delivery tick and
+    /// then in the order things were sent.
+    packets: BTreeMap<(u64, u64), Packet>,
+    next_call: u64,
     next_number: u64,
     /// True in the second phase, when nothing goes wrong any more.
     quiet: bool,
@@ -203,6 +274,11 @@ impl Sim {
             partition: None,
             checker: Checker::new(),
             stats: Stats::default(),
+            producers: (0..config.producers)
+                .map(|index| Producer::new(format!("producer-{index}")))
+                .collect(),
+            packets: BTreeMap::new(),
+            next_call: 0,
             next_number: 0,
             quiet: false,
             clients_stopped: false,
@@ -228,6 +304,12 @@ impl Sim {
             );
             sim.start(id);
         }
+        // Producers join at different times, so that some register while
+        // the cluster is in trouble and not all of them at a quiet start.
+        let latest_start = sim.config.ticks / 2;
+        for producer in &mut sim.producers {
+            producer.resume_at = sim.rng.range(0, latest_start);
+        }
         sim
     }
 
@@ -248,6 +330,10 @@ impl Sim {
         self.deliver_due_messages()?;
         if self.rng.chance(self.config.propose_rate) && !self.clients_stopped {
             self.client_proposes()?;
+        }
+        if !self.producers.is_empty() {
+            self.deliver_due_packets()?;
+            self.producers_act()?;
         }
         self.tick_nodes()?;
         if self.now.is_multiple_of(LOG_CHECK_INTERVAL) {
@@ -327,6 +413,23 @@ impl Sim {
                 ));
             }
             self.checker.check_state(*id, &slot.state)?;
+        }
+        // Every batch a producer sent is in the topic, and the producer
+        // knows it. That each is there only once was checked as it went
+        // in.
+        for (index, producer) in self.producers.iter().enumerate() {
+            let stored = self.checker.stored(index as u64);
+            let done = producer.in_flight.is_none() && producer.confirmed == producer.sent;
+            if !done || stored != producer.sent {
+                return Err(Violation::new(
+                    ViolationKind::Stalled,
+                    format!(
+                        "producer {index} sent {} batches, has {} confirmed, \
+                         and {stored} are in the topic",
+                        producer.sent, producer.confirmed
+                    ),
+                ));
+            }
         }
         self.check_all_logs()
     }
@@ -526,13 +629,231 @@ impl Sim {
         };
         match node.propose(client_command(number)) {
             Ok(id) => {
-                slot.pending.push(Pending { id, number });
+                let waiter = Waiter::Proposal(number);
+                slot.pending.push(Pending { id, waiter });
                 self.stats.accepted += 1;
                 self.note(|| format!("{target} accepted proposal {number} at {id}"));
                 self.handle_ready(target)
             }
             Err(ProposeError::NotLeader { .. }) => Ok(()),
             Err(ProposeError::Storage(never)) => match never {},
+        }
+    }
+
+    // ---- producers ---------------------------------------------------------
+
+    /// Lets every producer that is free send what it has to send next:
+    /// a registration, the batch in flight again, or a new batch.
+    fn producers_act(&mut self) -> Result<(), Violation> {
+        if !self.checker.topic_ready() {
+            return Ok(());
+        }
+        for index in 0..self.producers.len() {
+            let wants_new = self.rng.chance(self.config.propose_rate) && !self.clients_stopped;
+            let now = self.now;
+            let producer = &mut self.producers[index];
+            if !producer.is_free(now) {
+                continue;
+            }
+            let request = match (producer.handle, producer.in_flight.as_mut()) {
+                (None, None) if self.clients_stopped => continue,
+                (None, _) => Request::Register {
+                    name: producer.name.clone(),
+                },
+                (Some(handle), Some(batch)) => {
+                    batch.sends += 1;
+                    self.stats.resends += 1;
+                    Request::Produce {
+                        stamp: stamp(handle, batch.sequence),
+                        number: batch.number,
+                    }
+                }
+                (Some(handle), None) => {
+                    if !wants_new {
+                        continue;
+                    }
+                    let batch = Batch {
+                        sequence: Sequence::new(producer.sent),
+                        number: self.next_number,
+                        sends: 1,
+                    };
+                    self.next_number += 1;
+                    self.stats.batches += 1;
+                    self.checker
+                        .note_issued(index as u64, producer.sent, batch.number);
+                    producer.sent += 1;
+                    producer.in_flight = Some(batch);
+                    Request::Produce {
+                        stamp: stamp(handle, batch.sequence),
+                        number: batch.number,
+                    }
+                }
+            };
+            self.next_call += 1;
+            let id = self.next_call;
+            producer.waiting = Some((id, now + CALL_TIMEOUT));
+            let hint = producer.hint.take();
+            let to = hint.unwrap_or_else(|| NodeId::new(self.rng.range(1, self.config.nodes)));
+            self.note(|| format!("producer {index} call {id} to {to}: {request:?}"));
+            let call = Call {
+                id,
+                producer: index,
+                request,
+            };
+            self.post_packet(Packet::Request { to, call });
+        }
+        Ok(())
+    }
+
+    /// Hands a request or an answer to the network between producers and
+    /// nodes, which loses, repeats and delays them like any message.
+    fn post_packet(&mut self, packet: Packet) {
+        if !self.quiet && self.rng.chance(self.config.drop_rate) {
+            return;
+        }
+        let copies = if !self.quiet && self.rng.chance(self.config.duplicate_rate) {
+            2
+        } else {
+            1
+        };
+        for _ in 0..copies {
+            let delay = if self.quiet {
+                1
+            } else {
+                self.rng.range(self.config.min_delay, self.config.max_delay)
+            };
+            self.sequence += 1;
+            self.packets
+                .insert((self.now + delay, self.sequence), packet.clone());
+        }
+    }
+
+    fn deliver_due_packets(&mut self) -> Result<(), Violation> {
+        while let Some(first) = self.packets.first_entry() {
+            if first.key().0 > self.now {
+                break;
+            }
+            match first.remove() {
+                Packet::Request { to, call } => self.serve(to, call)?,
+                Packet::Reply {
+                    producer,
+                    call,
+                    reply,
+                } => self.producer_hears(producer, call, reply)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// What a node does with a producer's request, the way a server
+    /// does it: only a leader that has applied an entry of its own term
+    /// answers, a batch it knows to be stored is answered at once, and
+    /// anything else is proposed and answered when it has been applied.
+    fn serve(&mut self, to: NodeId, call: Call) -> Result<(), Violation> {
+        let now = self.now;
+        let bug = self.config.bug;
+        let slot = self.slots.get_mut(&to).expect("known node");
+        let Some(node) = slot.node.as_mut() else {
+            // The node is down. The producer hears nothing.
+            return Ok(());
+        };
+        let caught_up = node
+            .log()
+            .working()
+            .get(slot.applied)
+            .is_some_and(|entry| entry.term() == node.term());
+        let prepared = if !node.is_leader() {
+            Err(Reply::Retry {
+                hint: node.leader(),
+            })
+        } else if !caught_up {
+            Err(Reply::Retry { hint: None })
+        } else {
+            match &call.request {
+                Request::Register { name } => slot
+                    .state
+                    .prepare_init_producer(name)
+                    .map_err(|error| Reply::Refused(error.to_string())),
+                Request::Produce { stamp, number } => {
+                    let records = client_records(*number);
+                    let time = Timestamp::from_millis(now);
+                    match slot
+                        .state
+                        .prepare_idempotent_produce(SIM_TOPIC, *stamp, records, time)
+                    {
+                        Ok(IdempotentProduce::Duplicate { base_offset, .. }) => {
+                            self.stats.known_repeats += 1;
+                            Err(Reply::Stored {
+                                offset: base_offset,
+                            })
+                        }
+                        Ok(IdempotentProduce::Propose(command)) => Ok(match command {
+                            Command::Append(mut batch) if bug == Some(Bug::DropStamp) => {
+                                batch.producer = None;
+                                Command::Append(batch)
+                            }
+                            command => command,
+                        }),
+                        Err(BrokerError::Rejected(Rejection::ProducerFenced { .. })) => {
+                            Err(Reply::Fenced)
+                        }
+                        // A leader that has been replaced may not have
+                        // the topic yet. The producer saw it created, so
+                        // it tries again.
+                        Err(BrokerError::UnknownTopic(_)) => Err(Reply::Retry { hint: None }),
+                        Err(error) => Err(Reply::Refused(error.to_string())),
+                    }
+                }
+            }
+        };
+        let reply = match prepared {
+            Ok(command) => match node.propose(command) {
+                Ok(id) => {
+                    let waiter = Waiter::Call {
+                        call: call.id,
+                        producer: call.producer,
+                    };
+                    slot.pending.push(Pending { id, waiter });
+                    self.note(|| format!("{to} accepted call {} at {id}", call.id));
+                    return self.handle_ready(to);
+                }
+                Err(ProposeError::NotLeader { leader }) => Reply::Retry { hint: leader },
+                Err(ProposeError::Storage(never)) => match never {},
+            },
+            Err(reply) => reply,
+        };
+        self.post_packet(Packet::Reply {
+            producer: call.producer,
+            call: call.id,
+            reply,
+        });
+        Ok(())
+    }
+
+    fn producer_hears(&mut self, index: usize, call: u64, reply: Reply) -> Result<(), Violation> {
+        let now = self.now;
+        let producer = &mut self.producers[index];
+        if producer.waiting.map(|(id, _)| id) != Some(call) {
+            // The answer to a call the producer gave up on.
+            return Ok(());
+        }
+        self.note(|| format!("producer {index} call {call} answered: {reply:?}"));
+        if matches!(reply, Reply::Registered { .. }) {
+            self.stats.registrations += 1;
+        }
+        let producer = &mut self.producers[index];
+        match producer.hear(reply, now) {
+            Event::Nothing => Ok(()),
+            Event::Confirmed { batch, offset } => self.checker.check_confirmed(
+                index as u64,
+                batch.sequence.get(),
+                batch.number,
+                offset,
+            ),
+            Event::Broken(why) => Err(Violation::new(
+                ViolationKind::WriteRefused,
+                format!("producer {index} {why}"),
+            )),
         }
     }
 
@@ -616,6 +937,7 @@ impl Sim {
         }
 
         // 3. Apply what is committed.
+        let mut registered = Vec::new();
         while slot.applied < ready.commit_index {
             let next = slot.applied.next();
             let Some(entry) = node.log().working().get(next) else {
@@ -635,6 +957,11 @@ impl Sim {
                 )
             })?;
             self.checker.observe_result(id, next, applied)?;
+            if let Applied::ProducerReady { id: producer, .. } = applied {
+                // What a registration reports is read right here, before
+                // anything after it is applied.
+                registered.push((next, progress(&slot.state, producer)));
+            }
             slot.applied = next;
         }
 
@@ -642,6 +969,7 @@ impl Sim {
         // accepted it, still leading the same term, sees it committed.
         let is_leader = node.is_leader();
         let mut still_pending = Vec::new();
+        let mut replies = Vec::new();
         for pending in slot.pending.drain(..) {
             if !is_leader || pending.id.term != term {
                 // Leadership was lost. The outcome is unknown to this
@@ -649,11 +977,27 @@ impl Sim {
                 // leader.
                 continue;
             }
-            if pending.id.index <= ready.commit_index {
-                self.checker.check_ack(pending.id, pending.number)?;
-                self.stats.acknowledged += 1;
-            } else {
+            if pending.id.index > ready.commit_index {
                 still_pending.push(pending);
+                continue;
+            }
+            match pending.waiter {
+                Waiter::Proposal(number) => {
+                    self.checker.check_ack(pending.id, number)?;
+                    self.stats.acknowledged += 1;
+                }
+                Waiter::Call { call, producer } => {
+                    let last = registered
+                        .iter()
+                        .find(|(index, _)| *index == pending.id.index)
+                        .and_then(|(_, last)| *last);
+                    let reply = answer(self.checker.result(pending.id.index), last);
+                    replies.push(Packet::Reply {
+                        producer,
+                        call,
+                        reply,
+                    });
+                }
             }
         }
         slot.pending = still_pending;
@@ -661,6 +1005,9 @@ impl Sim {
         // 4. Send.
         for message in ready.messages {
             self.post(message);
+        }
+        for reply in replies {
+            self.post_packet(reply);
         }
         Ok(())
     }
@@ -721,6 +1068,10 @@ impl Sim {
             acknowledged: self.stats.acknowledged,
             committed: self.checker.committed().len() as u64,
             records: self.checker.records(),
+            batches: self.stats.batches,
+            resends: self.stats.resends,
+            repeats: self.stats.known_repeats + self.checker.repeats(),
+            registrations: self.stats.registrations,
             fingerprint: 0,
         };
         report.fingerprint = self.fingerprint(&report);

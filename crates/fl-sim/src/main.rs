@@ -31,6 +31,10 @@ struct Args {
     /// machine and every node's copy of it is compared.
     #[arg(long)]
     topic: bool,
+    /// Producers that number their batches and send a batch again when
+    /// no answer comes. Implies --topic.
+    #[arg(long, default_value_t = 0)]
+    producers: u64,
     /// Record recent events and print them if a run fails.
     #[arg(long)]
     trace: bool,
@@ -57,6 +61,10 @@ fn main() -> ExitCode {
     let mut partitions = 0u64;
     let mut elections = 0u64;
     let mut records = 0u64;
+    let mut batches = 0u64;
+    let mut resends = 0u64;
+    let mut repeats = 0u64;
+    let mut registrations = 0u64;
 
     // A node reports a broken internal invariant by panicking. The
     // simulator turns that into a violation, so the default panic message
@@ -74,7 +82,8 @@ fn main() -> ExitCode {
             config.ticks = ticks;
         }
         config.trace = args.trace;
-        config.topic = args.topic;
+        config.topic = args.topic || args.producers > 0;
+        config.producers = args.producers;
 
         match run(config) {
             Ok(report) => {
@@ -83,6 +92,10 @@ fn main() -> ExitCode {
                 partitions += report.partitions;
                 elections += report.leaders_elected;
                 records += report.records;
+                batches += report.batches;
+                resends += report.resends;
+                repeats += report.repeats;
+                registrations += report.registrations;
                 if args.verbose {
                     println!(
                         "seed {seed}: ok, {} committed, {} leaders, {} crashes, \
@@ -102,8 +115,17 @@ fn main() -> ExitCode {
                     println!("{line}");
                 }
                 println!("FAILED: {violation}");
+                let mut extra = String::new();
+                if args.producers > 0 {
+                    extra = format!(" --producers {}", args.producers);
+                } else if args.topic {
+                    extra.push_str(" --topic");
+                }
+                if let Some(ticks) = args.ticks {
+                    extra.push_str(&format!(" --ticks {ticks}"));
+                }
                 println!(
-                    "replay with: fl-sim --seed {seed} --count 1 --nodes {} --profile {} --trace",
+                    "replay with: fl-sim --seed {seed} --count 1 --nodes {} --profile {}{extra} --trace",
                     args.nodes,
                     format!("{:?}", args.profile).to_lowercase(),
                 );
@@ -118,8 +140,15 @@ fn main() -> ExitCode {
         args.count,
         started.elapsed().as_secs_f64(),
     );
-    if args.topic {
+    if args.topic || args.producers > 0 {
         println!("{records} records in the topic, the same on every node");
+    }
+    if args.producers > 0 {
+        println!(
+            "{batches} batches from producers, sent again {resends} times and \
+             recognized as repeats {repeats} times, none stored twice"
+        );
+        println!("producers registered {registrations} times");
     }
     ExitCode::SUCCESS
 }

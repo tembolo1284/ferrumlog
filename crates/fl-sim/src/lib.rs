@@ -15,6 +15,9 @@
 //!   restarts them from what was durable at that moment.
 //! * Lets clocks run slow or fast.
 //! * Sends proposals to random nodes the whole time.
+//! * Optionally runs producers, which number their batches and send a
+//!   batch again whenever no answer comes. Their requests and answers
+//!   are lost, repeated and delayed too.
 //!
 //! # What it checks
 //!
@@ -44,6 +47,16 @@
 //! * Once the faults stop, the cluster elects one leader, commits a new
 //!   entry, and every node ends up with the same log.
 //!
+//! and, for producers, what makes sending a batch again safe:
+//!
+//! * No batch is stored twice, however often it was sent.
+//! * Every answer for a batch names the one place it was stored.
+//! * A producer's batches are stored in the order it sent them, with
+//!   none missing in between.
+//! * A producer that follows the rules is never turned away.
+//! * Once the faults stop, every batch a producer sent is stored and
+//!   the producer knows it.
+//!
 //! # Use
 //!
 //! ```
@@ -54,6 +67,7 @@
 //! ```
 
 mod checker;
+mod client;
 mod config;
 mod log;
 mod rng;

@@ -196,3 +196,91 @@ fn a_nonsense_rate_is_rejected() {
     config.drop_rate = 1.5;
     let _ = run(config);
 }
+
+// ---- producers --------------------------------------------------------------
+
+fn total(reports: &[Report], field: impl Fn(&Report) -> u64) -> u64 {
+    reports.iter().map(field).sum()
+}
+
+#[test]
+fn a_batch_sent_again_is_never_stored_twice() {
+    // Producers send a batch again whenever no answer comes, to any
+    // node, while requests and answers are lost, repeated and delayed
+    // and leaders come and go. The checks run inside every one of these.
+    let normal = all_pass(0..100, |seed| SimConfig::new(seed).with_producers(3));
+    assert!(total(&normal, |r| r.batches) > 20_000);
+    assert!(total(&normal, |r| r.crashes) > 500);
+    // Batches really did arrive again after they were stored.
+    assert!(total(&normal, |r| r.repeats) > 1_000);
+    assert!(total(&normal, |r| r.resends) > 20_000);
+
+    let harsh = all_pass(0..100, |seed| SimConfig::harsh(seed).with_producers(3));
+    assert!(total(&harsh, |r| r.batches) > 5_000);
+    assert!(total(&harsh, |r| r.crashes) > 4_000);
+    assert!(total(&harsh, |r| r.repeats) > 300);
+    // Every producer registered, and some were told their epoch was out
+    // of date and registered again.
+    assert!(total(&harsh, |r| r.registrations) > 3 * 100);
+
+    all_pass(0..30, |seed| {
+        SimConfig::harsh(seed).with_nodes(5).with_producers(4)
+    });
+}
+
+#[test]
+fn a_calm_cluster_stores_every_batch_the_first_time() {
+    for report in all_pass(0..5, |seed| SimConfig::calm(seed).with_producers(3)) {
+        assert!(report.batches > 500, "{report:?}");
+        assert_eq!(report.repeats, 0, "{report:?}");
+        assert_eq!(report.registrations, 3, "{report:?}");
+        // The topic holds the ordinary proposals and the batches, once
+        // each.
+        assert_eq!(
+            report.records,
+            report.accepted + report.batches,
+            "{report:?}"
+        );
+    }
+}
+
+#[test]
+fn producers_do_not_change_what_a_seed_decides() {
+    let config = || SimConfig::harsh(7).with_producers(3);
+    assert_eq!(run(config()).unwrap(), run(config()).unwrap());
+
+    let mut traced = config();
+    traced.trace = true;
+    assert_eq!(run(traced).unwrap(), run(config()).unwrap());
+
+    // A run without producers has none of their counters.
+    let plain = run(SimConfig::new(7).with_topic()).unwrap();
+    assert_eq!(
+        (
+            plain.batches,
+            plain.resends,
+            plain.repeats,
+            plain.registrations
+        ),
+        (0, 0, 0, 0)
+    );
+}
+
+#[test]
+fn without_the_stamp_a_batch_sent_again_is_stored_twice() {
+    // The state machine gets the batch as an ordinary append and cannot
+    // tell that it has stored it before.
+    let found = violations(0..20, |seed| {
+        SimConfig::new(seed)
+            .with_producers(3)
+            .with_bug(Bug::DropStamp)
+    });
+    assert_eq!(found.len(), 20, "caught on {} of 20 seeds", found.len());
+    for violation in &found {
+        assert_eq!(
+            violation.kind,
+            ViolationKind::RecordStoredTwice,
+            "{violation}"
+        );
+    }
+}

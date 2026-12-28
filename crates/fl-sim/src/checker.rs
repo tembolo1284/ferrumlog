@@ -6,7 +6,8 @@ use std::fmt;
 use fl_broker::{Applied, TopicState};
 use fl_raft::MemLog;
 use fl_types::{
-    Command, LogEntry, LogId, LogIndex, NodeId, Record, RecordBatch, Term, TopicId, TopicName,
+    Command, LogEntry, LogId, LogIndex, NodeId, Offset, Record, RecordBatch, Term, TopicId,
+    TopicName,
 };
 
 /// Name of the topic simulated clients write to, when the run has one.
@@ -34,6 +35,14 @@ pub enum ViolationKind {
     /// A node's state machine answered an entry differently from the
     /// first node to apply it, or ended up in a different state.
     StateMachineDiverged,
+    /// A producer's batch was written to the topic more than once.
+    RecordStoredTwice,
+    /// A producer's batches are in the topic in another order than it
+    /// sent them, or with one missing in between.
+    ProducerOrder,
+    /// A producer that followed the rules was turned away, or was told
+    /// something about its own batches that cannot be true.
+    WriteRefused,
     /// A node's durable term went down.
     TermWentBackwards,
     /// With every fault removed, the cluster still did not recover.
@@ -85,8 +94,12 @@ impl std::error::Error for Violation {}
 /// Builds the command a simulated client proposes. The number identifies
 /// the proposal, so the checker can recognize it in the committed log.
 pub(crate) fn client_command(number: u64) -> Command {
-    let record = Record::new(number.to_be_bytes().to_vec());
-    Command::Append(RecordBatch::new(TopicId::new(1), vec![record]))
+    Command::Append(RecordBatch::new(TopicId::new(1), client_records(number)))
+}
+
+/// The one record a simulated client's batch holds.
+pub(crate) fn client_records(number: u64) -> Vec<Record> {
+    vec![Record::new(number.to_be_bytes().to_vec())]
 }
 
 /// Builds the command that creates the topic simulated clients write to.
@@ -126,6 +139,15 @@ pub struct Checker {
     model: TopicState,
     /// What the model answered for each committed entry.
     results: Vec<Applied>,
+    /// Every batch a producer has sent, by the number in its record:
+    /// which producer, and which of its batches.
+    issued: BTreeMap<u64, (u64, u64)>,
+    /// Where the model stored each producer batch.
+    stored_at: BTreeMap<u64, Offset>,
+    /// How many batches of each producer the model has stored.
+    stored: BTreeMap<u64, u64>,
+    /// How often the model recognized a batch it had already stored.
+    repeats: u64,
 }
 
 impl Checker {
@@ -155,6 +177,84 @@ impl Checker {
             .topic_id(SIM_TOPIC)
             .and_then(|id| self.model.high_watermark(id))
             .map_or(0, |offset| offset.get())
+    }
+
+    /// What the model answered for the committed entry at `index`.
+    pub fn result(&self, index: LogIndex) -> Option<Applied> {
+        let position = (index.get() as usize).checked_sub(1)?;
+        self.results.get(position).copied()
+    }
+
+    /// Records that `producer` sent its batch number `sequence`, holding
+    /// `number`. A producer may send the same batch many times. It is
+    /// recorded once, before the first.
+    pub fn note_issued(&mut self, producer: u64, sequence: u64, number: u64) {
+        self.proposed.insert(number);
+        self.issued.insert(number, (producer, sequence));
+    }
+
+    /// How many batches of `producer` are in the topic.
+    pub fn stored(&self, producer: u64) -> u64 {
+        self.stored.get(&producer).copied().unwrap_or(0)
+    }
+
+    /// How often the state machine was handed a batch it had already
+    /// stored, and stored nothing.
+    pub fn repeats(&self) -> u64 {
+        self.repeats
+    }
+
+    /// Checks what a producer was told: that its batch is in the topic
+    /// at `offset`. However often and by whichever node it is told, the
+    /// answer must be the one place the batch was stored.
+    pub fn check_confirmed(
+        &self,
+        producer: u64,
+        sequence: u64,
+        number: u64,
+        offset: Offset,
+    ) -> Result<(), Violation> {
+        let found = self.stored_at.get(&number).copied();
+        if found == Some(offset) {
+            return Ok(());
+        }
+        Err(Violation::new(
+            ViolationKind::AckedButLost,
+            format!(
+                "producer {producer} was told its batch {sequence} is at {offset}, \
+                 the topic holds it at {found:?}"
+            ),
+        ))
+    }
+
+    /// Records that the model stored a batch at `offset`, and checks it
+    /// if a producer sent it: no batch twice, and each producer's
+    /// batches in the order it sent them with none missing.
+    fn note_stored(&mut self, number: u64, offset: Offset, id: LogId) -> Result<(), Violation> {
+        let Some(&(producer, sequence)) = self.issued.get(&number) else {
+            return Ok(());
+        };
+        if let Some(first) = self.stored_at.insert(number, offset) {
+            return Err(Violation::new(
+                ViolationKind::RecordStoredTwice,
+                format!(
+                    "batch {sequence} of producer {producer} is in the topic at {first} \
+                     and again at {offset}, from {id}"
+                ),
+            ));
+        }
+        let stored = self.stored.entry(producer).or_insert(0);
+        if sequence != *stored {
+            return Err(Violation::new(
+                ViolationKind::ProducerOrder,
+                format!(
+                    "batch {sequence} of producer {producer} was stored at {offset}, \
+                     where its batch {stored} belongs"
+                ),
+            ));
+        }
+        *stored += 1;
+        Ok(())
     }
 
     /// Checks what a node's own state machine answered for the entry at
@@ -251,14 +351,20 @@ impl Checker {
             ));
         }
 
-        if let Some(number) = command_number(&entry.command) {
+        let number = command_number(&entry.command);
+        if let Some(number) = number {
             if !self.proposed.contains(&number) {
                 return Err(Violation::new(
                     ViolationKind::UnknownCommand,
                     format!("proposal {number} at {} was never sent", entry.id),
                 ));
             }
-            if !self.committed_numbers.insert(number) {
+            // A producer sends a batch again when no answer comes, so its
+            // batch may be in the log more than once. What must not
+            // happen is that it is stored more than once, and that is
+            // judged below by what the state machine did with it.
+            let from_producer = self.issued.contains_key(&number);
+            if !from_producer && !self.committed_numbers.insert(number) {
                 return Err(Violation::new(
                     ViolationKind::DuplicateCommand,
                     format!("proposal {number} was committed again at {}", entry.id),
@@ -271,6 +377,13 @@ impl Checker {
                 format!("the state machine refused {}: {error}", entry.id),
             )
         })?;
+        match (applied, number) {
+            (Applied::Appended { base_offset, .. }, Some(number)) => {
+                self.note_stored(number, base_offset, entry.id)?;
+            }
+            (Applied::Duplicate { .. }, _) => self.repeats += 1,
+            _ => {}
+        }
         self.results.push(applied);
         self.committed.push(entry.clone());
         self.seen_in_term.push(node_term);
@@ -351,6 +464,8 @@ impl Checker {
 
 #[cfg(test)]
 mod tests {
+    use fl_types::{ProducerEpoch, ProducerId, ProducerName, ProducerStamp, Sequence};
+
     use super::*;
 
     fn n(id: u64) -> NodeId {
@@ -380,6 +495,81 @@ mod tests {
     fn applied(checker: &mut Checker, entry: &LogEntry) -> Applied {
         checker.observe_apply(n(1), entry.term(), entry).unwrap();
         *checker.results.last().unwrap()
+    }
+
+    /// A checker whose model has the clients' topic and one registered
+    /// producer, from entries 1 and 2.
+    fn checker_with_producer() -> Checker {
+        let mut checker = Checker::new();
+        let name = ProducerName::new("p").unwrap();
+        let topic = LogEntry::new(t(1), LogIndex::new(1), topic_command());
+        let init = LogEntry::new(t(1), LogIndex::new(2), Command::InitProducer { name });
+        applied(&mut checker, &topic);
+        applied(&mut checker, &init);
+        checker
+    }
+
+    /// The producer's batch `sequence`, holding `number`, with its stamp.
+    fn stamped(index: u64, sequence: u64, number: u64) -> LogEntry {
+        let stamp = ProducerStamp {
+            producer: ProducerId::new(1),
+            epoch: ProducerEpoch::FIRST,
+            sequence: Sequence::new(sequence),
+        };
+        let batch = RecordBatch::new(TopicId::new(1), client_records(number)).with_producer(stamp);
+        LogEntry::new(t(1), LogIndex::new(index), Command::Append(batch))
+    }
+
+    #[test]
+    fn a_batch_in_the_log_twice_is_stored_once() {
+        let mut checker = checker_with_producer();
+        checker.note_issued(0, 0, 50);
+        checker.note_issued(0, 1, 51);
+        let first = applied(&mut checker, &stamped(3, 0, 50));
+        assert!(matches!(first, Applied::Appended { .. }), "{first:?}");
+        let again = applied(&mut checker, &stamped(4, 0, 50));
+        assert!(matches!(again, Applied::Duplicate { .. }), "{again:?}");
+        applied(&mut checker, &stamped(5, 1, 51));
+        assert_eq!(
+            (checker.stored(0), checker.repeats(), checker.records()),
+            (2, 1, 2)
+        );
+
+        // The producer may be told where its batch is, and nothing else.
+        assert_eq!(checker.check_confirmed(0, 0, 50, Offset::ZERO), Ok(()));
+        assert_eq!(
+            kind(checker.check_confirmed(0, 0, 50, Offset::new(1))),
+            ViolationKind::AckedButLost
+        );
+        checker.note_issued(0, 2, 52);
+        assert_eq!(
+            kind(checker.check_confirmed(0, 2, 52, Offset::new(2))),
+            ViolationKind::AckedButLost
+        );
+    }
+
+    #[test]
+    fn a_batch_stored_twice_is_caught() {
+        // Without its stamp the state machine cannot recognize the
+        // batch, and stores it both times.
+        let mut checker = checker_with_producer();
+        checker.note_issued(0, 0, 50);
+        applied(&mut checker, &entry(1, 3, 50));
+        assert_eq!(
+            kind(checker.observe_apply(n(1), t(1), &entry(1, 4, 50))),
+            ViolationKind::RecordStoredTwice
+        );
+    }
+
+    #[test]
+    fn batches_stored_out_of_order_are_caught() {
+        let mut checker = checker_with_producer();
+        checker.note_issued(0, 0, 50);
+        checker.note_issued(0, 1, 51);
+        assert_eq!(
+            kind(checker.observe_apply(n(1), t(1), &entry(1, 3, 51))),
+            ViolationKind::ProducerOrder
+        );
     }
 
     #[test]
