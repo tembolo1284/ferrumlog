@@ -41,6 +41,10 @@ pub struct Report {
     pub messages_duplicated: u64,
     /// Node crashes.
     pub crashes: u64,
+    /// Times every node was down at once.
+    pub full_restarts: u64,
+    /// Times a producer's process died and a new one took over.
+    pub producer_restarts: u64,
     /// Partitions.
     pub partitions: u64,
     /// Terms in which some node became leader.
@@ -138,6 +142,10 @@ struct Slot {
     doom: Option<Doom>,
     /// Proposals this node accepted as leader and has not yet resolved.
     pending: Vec<Pending>,
+    /// Used only with [`Bug::LeaderMemory`]: where this node stored each
+    /// producer batch while it led. It lives in memory, so a crash
+    /// empties it, and no other node ever sees it.
+    memory: BTreeMap<(ProducerId, Sequence), Offset>,
 }
 
 struct Pending {
@@ -150,8 +158,24 @@ struct Pending {
 enum Waiter {
     /// An ordinary client's proposal with this number.
     Proposal(u64),
-    /// A producer's call.
-    Call { call: u64, producer: usize },
+    /// A producer's call, with the stamp if it was a batch.
+    Call {
+        call: u64,
+        producer: usize,
+        stamp: Option<ProducerStamp>,
+    },
+}
+
+impl Waiter {
+    /// True if this is a call for the given producer's batch.
+    fn is_for(&self, key: (ProducerId, Sequence)) -> bool {
+        match self {
+            Waiter::Call {
+                stamp: Some(stamp), ..
+            } => (stamp.producer, stamp.sequence) == key,
+            _ => false,
+        }
+    }
 }
 
 /// The producer's most recent batch in the clients' topic, and where it
@@ -224,6 +248,8 @@ struct Stats {
     lost: u64,
     duplicated: u64,
     crashes: u64,
+    full_restarts: u64,
+    producer_restarts: u64,
     partitions: u64,
     max_term: u64,
     proposals: u64,
@@ -300,6 +326,7 @@ impl Sim {
                     incarnation: 0,
                     doom: None,
                     pending: Vec::new(),
+                    memory: BTreeMap::new(),
                 },
             );
             sim.start(id);
@@ -473,6 +500,19 @@ impl Sim {
                 _ => self.slots.get_mut(&id).expect("known node").doom = Some(Doom::BeforeSend),
             }
         }
+
+        // A full restart. Every node that is up goes down in the same
+        // tick, so nothing that lives in memory survives anywhere. They
+        // come back one by one.
+        let rate = self.config.full_restart_rate;
+        if rate > 0.0 && self.rng.chance(rate) {
+            self.note(|| "the whole cluster goes down".to_string());
+            let ids: Vec<NodeId> = self.slots.keys().copied().collect();
+            for id in ids {
+                self.crash(id, "with the whole cluster");
+            }
+            self.stats.full_restarts += 1;
+        }
     }
 
     fn crash(&mut self, id: NodeId, when: &str) {
@@ -491,6 +531,7 @@ impl Sim {
         slot.restart_at = self.now + downtime;
         slot.doom = None;
         slot.pending.clear();
+        slot.memory.clear();
         self.stats.crashes += 1;
         let back_at = self.now + downtime;
         self.note(|| format!("{id} crashed {when}, back at {back_at}"));
@@ -650,8 +691,15 @@ impl Sim {
         }
         for index in 0..self.producers.len() {
             let wants_new = self.rng.chance(self.config.propose_rate) && !self.clients_stopped;
+            let dies = !self.quiet && self.rng.chance(self.config.producer_restart_rate);
             let now = self.now;
             let producer = &mut self.producers[index];
+            if dies {
+                producer.restart(now);
+                self.stats.producer_restarts += 1;
+                self.note(|| format!("producer {index} restarted"));
+                continue;
+            }
             if !producer.is_free(now) {
                 continue;
             }
@@ -774,6 +822,18 @@ impl Sim {
                     .state
                     .prepare_init_producer(name)
                     .map_err(|error| Reply::Refused(error.to_string())),
+                Request::Produce { stamp, number } if bug == Some(Bug::LeaderMemory) => {
+                    let key = (stamp.producer, stamp.sequence);
+                    if let Some(&offset) = slot.memory.get(&key) {
+                        Err(Reply::Stored { offset })
+                    } else if slot.pending.iter().any(|entry| entry.waiter.is_for(key)) {
+                        // Already being stored. That call's answer is
+                        // the one that counts, and this one gets none.
+                        return Ok(());
+                    } else {
+                        Ok(client_command(*number))
+                    }
+                }
                 Request::Produce { stamp, number } => {
                     let records = client_records(*number);
                     let time = Timestamp::from_millis(now);
@@ -809,9 +869,14 @@ impl Sim {
         let reply = match prepared {
             Ok(command) => match node.propose(command) {
                 Ok(id) => {
+                    let stamp = match &call.request {
+                        Request::Produce { stamp, .. } => Some(*stamp),
+                        Request::Register { .. } => None,
+                    };
                     let waiter = Waiter::Call {
                         call: call.id,
                         producer: call.producer,
+                        stamp,
                     };
                     slot.pending.push(Pending { id, waiter });
                     self.note(|| format!("{to} accepted call {} at {id}", call.id));
@@ -986,12 +1051,35 @@ impl Sim {
                     self.checker.check_ack(pending.id, number)?;
                     self.stats.acknowledged += 1;
                 }
-                Waiter::Call { call, producer } => {
-                    let last = registered
+                Waiter::Call {
+                    call,
+                    producer,
+                    stamp,
+                } => {
+                    let applied = self.checker.result(pending.id.index);
+                    let mut last = registered
                         .iter()
                         .find(|(index, _)| *index == pending.id.index)
                         .and_then(|(_, last)| *last);
-                    let reply = answer(self.checker.result(pending.id.index), last);
+                    if bug == Some(Bug::LeaderMemory) {
+                        // The leader's memory stands in for the state.
+                        match (applied, stamp) {
+                            (Some(Applied::Appended { base_offset, .. }), Some(stamp)) => {
+                                let key = (stamp.producer, stamp.sequence);
+                                slot.memory.insert(key, base_offset);
+                            }
+                            (Some(Applied::ProducerReady { id, .. }), _) => {
+                                last = slot
+                                    .memory
+                                    .iter()
+                                    .filter(|((producer, _), _)| *producer == id)
+                                    .map(|((_, sequence), offset)| (*sequence, *offset))
+                                    .next_back();
+                            }
+                            _ => {}
+                        }
+                    }
+                    let reply = answer(applied, last);
                     replies.push(Packet::Reply {
                         producer,
                         call,
@@ -1060,6 +1148,8 @@ impl Sim {
             messages_lost: self.stats.lost,
             messages_duplicated: self.stats.duplicated,
             crashes: self.stats.crashes,
+            full_restarts: self.stats.full_restarts,
+            producer_restarts: self.stats.producer_restarts,
             partitions: self.stats.partitions,
             leaders_elected: self.checker.terms_with_a_leader() as u64,
             max_term: self.stats.max_term,

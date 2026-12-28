@@ -35,6 +35,9 @@ struct Args {
     /// no answer comes. Implies --topic.
     #[arg(long, default_value_t = 0)]
     producers: u64,
+    /// Take the whole cluster down at once a few times in each run.
+    #[arg(long)]
+    full_restarts: bool,
     /// Record recent events and print them if a run fails.
     #[arg(long)]
     trace: bool,
@@ -65,6 +68,8 @@ fn main() -> ExitCode {
     let mut resends = 0u64;
     let mut repeats = 0u64;
     let mut registrations = 0u64;
+    let mut full_restarts = 0u64;
+    let mut producer_restarts = 0u64;
 
     // A node reports a broken internal invariant by panicking. The
     // simulator turns that into a violation, so the default panic message
@@ -84,6 +89,9 @@ fn main() -> ExitCode {
         config.trace = args.trace;
         config.topic = args.topic || args.producers > 0;
         config.producers = args.producers;
+        if args.full_restarts {
+            config = config.with_full_restarts();
+        }
 
         match run(config) {
             Ok(report) => {
@@ -96,6 +104,8 @@ fn main() -> ExitCode {
                 resends += report.resends;
                 repeats += report.repeats;
                 registrations += report.registrations;
+                full_restarts += report.full_restarts;
+                producer_restarts += report.producer_restarts;
                 if args.verbose {
                     println!(
                         "seed {seed}: ok, {} committed, {} leaders, {} crashes, \
@@ -120,6 +130,9 @@ fn main() -> ExitCode {
                     extra = format!(" --producers {}", args.producers);
                 } else if args.topic {
                     extra.push_str(" --topic");
+                }
+                if args.full_restarts {
+                    extra.push_str(" --full-restarts");
                 }
                 if let Some(ticks) = args.ticks {
                     extra.push_str(&format!(" --ticks {ticks}"));
@@ -148,7 +161,12 @@ fn main() -> ExitCode {
             "{batches} batches from producers, sent again {resends} times and \
              recognized as repeats {repeats} times, none stored twice"
         );
-        println!("producers registered {registrations} times");
+        println!(
+            "producers restarted {producer_restarts} times and registered {registrations} times"
+        );
+    }
+    if args.full_restarts {
+        println!("the whole cluster went down {full_restarts} times");
     }
     ExitCode::SUCCESS
 }

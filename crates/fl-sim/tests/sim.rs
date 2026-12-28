@@ -218,10 +218,10 @@ fn a_batch_sent_again_is_never_stored_twice() {
     let harsh = all_pass(0..100, |seed| SimConfig::harsh(seed).with_producers(3));
     assert!(total(&harsh, |r| r.batches) > 5_000);
     assert!(total(&harsh, |r| r.crashes) > 4_000);
-    assert!(total(&harsh, |r| r.repeats) > 300);
-    // Every producer registered, and some were told their epoch was out
-    // of date and registered again.
-    assert!(total(&harsh, |r| r.registrations) > 3 * 100);
+    assert!(total(&harsh, |r| r.repeats) > 200);
+    // Producer processes died, and the new ones registered and went on.
+    assert!(total(&harsh, |r| r.producer_restarts) > 300);
+    assert!(total(&harsh, |r| r.registrations) > 3 * 100 + 100);
 
     all_pass(0..30, |seed| {
         SimConfig::harsh(seed).with_nodes(5).with_producers(4)
@@ -277,10 +277,105 @@ fn without_the_stamp_a_batch_sent_again_is_stored_twice() {
     });
     assert_eq!(found.len(), 20, "caught on {} of 20 seeds", found.len());
     for violation in &found {
-        assert_eq!(
-            violation.kind,
-            ViolationKind::RecordStoredTwice,
-            "{violation}"
-        );
+        assert!(forgot_what_was_written(violation), "{violation}");
+    }
+    let twice = found
+        .iter()
+        .filter(|v| v.kind == ViolationKind::RecordStoredTwice)
+        .count();
+    assert!(twice >= 10, "stored twice on {twice} of 20 seeds");
+}
+
+// ---- restarts ---------------------------------------------------------------
+
+#[test]
+fn nothing_is_stored_twice_across_full_restarts() {
+    // Every node goes down at once, several times in a run, and producer
+    // processes die and start again. Whatever tells a repeat from a new
+    // batch has to come back from the logs alone.
+    let normal = all_pass(0..100, |seed| {
+        SimConfig::new(seed).with_producers(3).with_full_restarts()
+    });
+    assert!(total(&normal, |r| r.full_restarts) > 300);
+    assert!(total(&normal, |r| r.producer_restarts) > 500);
+    // Producers registered again after they came back, and went on.
+    assert!(total(&normal, |r| r.registrations) > 3 * 100 + 500);
+    assert!(total(&normal, |r| r.batches) > 20_000);
+    assert!(total(&normal, |r| r.repeats) > 1_000);
+
+    let harsh = all_pass(0..100, |seed| {
+        SimConfig::harsh(seed)
+            .with_producers(3)
+            .with_full_restarts()
+    });
+    assert!(total(&harsh, |r| r.full_restarts) > 300);
+    assert!(total(&harsh, |r| r.batches) > 5_000);
+
+    all_pass(0..30, |seed| {
+        SimConfig::harsh(seed)
+            .with_nodes(5)
+            .with_producers(4)
+            .with_full_restarts()
+    });
+}
+
+#[test]
+fn a_run_without_full_restarts_has_none() {
+    for report in all_pass(0..5, |seed| SimConfig::new(seed).with_producers(2)) {
+        assert_eq!(report.full_restarts, 0, "{report:?}");
+    }
+    // A calm run has no faults at all, so producers stay up too.
+    for report in all_pass(0..5, |seed| SimConfig::calm(seed).with_producers(2)) {
+        assert_eq!(report.producer_restarts, 0, "{report:?}");
+    }
+}
+
+/// The two ways a run shows that what producers wrote was forgotten.
+fn forgot_what_was_written(violation: &Violation) -> bool {
+    matches!(
+        violation.kind,
+        // A batch that was sent again was stored again.
+        ViolationKind::RecordStoredTwice
+        // A producer registered and was told less than it had confirmed.
+        | ViolationKind::WriteRefused
+    )
+}
+
+#[test]
+fn what_a_leader_keeps_in_memory_is_lost_with_the_leader() {
+    // While one leader stays up, remembering batches in its memory is
+    // enough.
+    all_pass(0..10, |seed| {
+        SimConfig::calm(seed)
+            .with_producers(3)
+            .with_bug(Bug::LeaderMemory)
+    });
+
+    // It stops being enough when leaders change.
+    let found = violations(0..20, |seed| {
+        SimConfig::new(seed)
+            .with_producers(3)
+            .with_bug(Bug::LeaderMemory)
+    });
+    assert_eq!(found.len(), 20, "caught on {} of 20 seeds", found.len());
+    for violation in &found {
+        assert!(forgot_what_was_written(violation), "{violation}");
+    }
+    let twice = found
+        .iter()
+        .filter(|v| v.kind == ViolationKind::RecordStoredTwice)
+        .count();
+    assert!(twice >= 5, "stored twice on {twice} of 20 seeds");
+
+    // And when the whole cluster restarts.
+    let found = violations(0..20, |seed| {
+        SimConfig::new(seed)
+            .with_producers(3)
+            .with_full_restarts()
+            .with_bug(Bug::LeaderMemory)
+    });
+    assert_eq!(found.len(), 20, "caught on {} of 20 seeds", found.len());
+    for violation in &found {
+        assert!(forgot_what_was_written(violation), "{violation}");
     }
 }

@@ -15,9 +15,12 @@
 //!   restarts them from what was durable at that moment.
 //! * Lets clocks run slow or fast.
 //! * Sends proposals to random nodes the whole time.
+//! * Optionally takes every node down at once, so that nothing held in
+//!   memory survives anywhere.
 //! * Optionally runs producers, which number their batches and send a
 //!   batch again whenever no answer comes. Their requests and answers
-//!   are lost, repeated and delayed too.
+//!   are lost, repeated and delayed too, and their processes die and
+//!   start again.
 //!
 //! # What it checks
 //!

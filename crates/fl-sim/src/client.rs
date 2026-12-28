@@ -11,6 +11,9 @@
 //!   from where the registration says its batches got to.
 //! * Only the answer to the call it is waiting on counts. An answer to a
 //!   call it gave up on is dropped, as a closed connection would.
+//! * Its process can die at any moment. The new one knows the name and
+//!   which batches were handed out, registers, and goes on from where
+//!   the registration says its batches got to.
 
 use fl_types::{NodeId, Offset, ProducerEpoch, ProducerId, ProducerStamp, Sequence};
 
@@ -19,6 +22,8 @@ use fl_types::{NodeId, Offset, ProducerEpoch, ProducerId, ProducerStamp, Sequenc
 pub(crate) const CALL_TIMEOUT: u64 = 30;
 /// How long a producer waits after being told to try elsewhere.
 const RETRY_PAUSE: u64 = 2;
+/// How long a producer's process takes to come back.
+const RESTART_PAUSE: u64 = 5;
 
 /// What a producer asks a node to do.
 #[derive(Clone, Debug)]
@@ -134,6 +139,20 @@ impl Producer {
     /// pausing, and it either waits on nothing or has waited too long.
     pub(crate) fn is_free(&self, now: u64) -> bool {
         now >= self.resume_at && self.waiting.is_none_or(|(_, deadline)| now >= deadline)
+    }
+
+    /// The producer's process dies and a new one takes over.
+    ///
+    /// The new one has no id, no epoch and no open call. What it keeps
+    /// is what a producer has on disk: its name and its own record of
+    /// the batches it handed out. Whether the last of those was stored
+    /// it does not know. Whatever the old process sent is still on its
+    /// way and can arrive later.
+    pub(crate) fn restart(&mut self, now: u64) {
+        self.handle = None;
+        self.waiting = None;
+        self.hint = None;
+        self.resume_at = now + RESTART_PAUSE;
     }
 
     /// Takes in the answer to the call the producer is waiting on.
@@ -286,6 +305,31 @@ mod tests {
         producer.hear(Reply::Fenced, 5);
         assert_eq!(
             producer.hear(registered(2, Some((2, 6))), 6),
+            Event::Confirmed {
+                batch: batch(2),
+                offset: Offset::new(6)
+            }
+        );
+        assert_eq!((producer.confirmed, producer.in_flight), (3, None));
+    }
+
+    #[test]
+    fn a_restarted_producer_registers_and_resumes() {
+        let mut producer = busy();
+        producer.hint = Some(NodeId::new(2));
+        producer.restart(10);
+        assert_eq!(
+            (producer.handle, producer.waiting, producer.hint),
+            (None, None, None)
+        );
+        assert!(!producer.is_free(14));
+        assert!(producer.is_free(15));
+        // Its own record of what it handed out is still there.
+        assert_eq!((producer.sent, producer.in_flight), (3, Some(batch(2))));
+
+        // The batch the old process sent got in after all.
+        assert_eq!(
+            producer.hear(registered(2, Some((2, 6))), 16),
             Event::Confirmed {
                 batch: batch(2),
                 offset: Offset::new(6)

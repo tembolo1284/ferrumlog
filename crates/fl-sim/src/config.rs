@@ -5,7 +5,7 @@
 /// These exist to prove that the checker can catch real bugs. The first
 /// two break the rule that a node's state must be on disk before it
 /// tells anyone about it. The third breaks the rule that the state
-/// machine is rebuilt from the log. The fourth takes away what lets the
+/// machine is rebuilt from the log. The last two take away what lets the
 /// state machine recognize a batch it has already stored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bug {
@@ -21,6 +21,12 @@ pub enum Bug {
     /// Propose a producer's batch without its stamp, as if producers did
     /// not exist. A batch that is sent again is then stored again.
     DropStamp,
+    /// Keep track of what producers have written in the leader's memory
+    /// and not in the replicated state. The leader remembers each batch
+    /// it stored and proposes batches without their stamp. This holds
+    /// while one leader stays up. A new leader, or the same node after
+    /// a restart, remembers nothing.
+    LeaderMemory,
 }
 
 /// Settings for one run. Rates are probabilities between 0 and 1.
@@ -48,6 +54,9 @@ pub struct SimConfig {
     pub crash_rate: f64,
     /// Longest time a crashed node stays down, in ticks.
     pub max_downtime: u64,
+    /// Chance, per tick, that every node goes down at once. 0 by
+    /// default, which leaves a run as it was without full restarts.
+    pub full_restart_rate: f64,
     /// Chance, per tick, that a partition starts while there is none.
     pub partition_rate: f64,
     /// Longest time a partition lasts, in ticks.
@@ -65,6 +74,9 @@ pub struct SimConfig {
     /// no answer comes. They write to the topic next to the ordinary
     /// clients. 0 by default, which leaves a run as it was without them.
     pub producers: u64,
+    /// Chance, per producer per tick, that its process dies and a new
+    /// one takes over under the same name.
+    pub producer_restart_rate: f64,
     /// A mistake to inject, or `None` for a correct driver.
     pub bug: Option<Bug>,
     /// Keep the last few hundred events and attach them to a violation.
@@ -85,12 +97,14 @@ impl SimConfig {
             max_delay: 4,
             crash_rate: 0.002,
             max_downtime: 80,
+            full_restart_rate: 0.0,
             partition_rate: 0.004,
             max_partition_ticks: 150,
             propose_rate: 0.3,
             clock_skew: 0.05,
             topic: false,
             producers: 0,
+            producer_restart_rate: 0.001,
             bug: None,
             trace: false,
         }
@@ -105,6 +119,7 @@ impl SimConfig {
             crash_rate: 0.0,
             partition_rate: 0.0,
             clock_skew: 0.0,
+            producer_restart_rate: 0.0,
             ..SimConfig::new(seed)
         }
     }
@@ -147,6 +162,13 @@ impl SimConfig {
         self
     }
 
+    /// The same run with the whole cluster going down a few times.
+    #[must_use]
+    pub fn with_full_restarts(mut self) -> Self {
+        self.full_restart_rate = 0.002;
+        self
+    }
+
     /// The same run with a deliberate mistake in the driver.
     #[must_use]
     pub fn with_bug(mut self, bug: Bug) -> Self {
@@ -179,9 +201,11 @@ impl SimConfig {
             ("drop_rate", self.drop_rate),
             ("duplicate_rate", self.duplicate_rate),
             ("crash_rate", self.crash_rate),
+            ("full_restart_rate", self.full_restart_rate),
             ("partition_rate", self.partition_rate),
             ("propose_rate", self.propose_rate),
             ("clock_skew", self.clock_skew),
+            ("producer_restart_rate", self.producer_restart_rate),
         ];
         for (name, rate) in rates {
             assert!(
