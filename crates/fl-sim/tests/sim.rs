@@ -125,6 +125,59 @@ fn forgetting_the_vote_is_caught() {
 }
 
 #[test]
+fn every_node_runs_the_same_state_machine() {
+    // With a topic, client writes land in the state machine. Each node
+    // runs its own copy and rebuilds it after every crash.
+    let reports = all_pass(0..60, |seed| SimConfig::new(seed).with_topic());
+    assert!(reports.iter().map(|r| r.crashes).sum::<u64>() > 200);
+    for report in &reports {
+        // Every acknowledged proposal is one record in the topic.
+        assert!(report.records >= report.acknowledged, "{report:?}");
+        assert!(report.records > 0, "{report:?}");
+    }
+
+    let harsh = all_pass(0..60, |seed| SimConfig::harsh(seed).with_topic());
+    assert!(harsh.iter().map(|r| r.crashes).sum::<u64>() > 2_000);
+    assert!(harsh.iter().map(|r| r.records).sum::<u64>() > 0);
+
+    all_pass(0..15, |seed| {
+        SimConfig::harsh(seed).with_nodes(5).with_topic()
+    });
+}
+
+#[test]
+fn a_calm_cluster_with_a_topic_stores_every_proposal() {
+    for report in all_pass(0..5, |seed| SimConfig::calm(seed).with_topic()) {
+        assert!(report.accepted > 100, "{report:?}");
+        assert_eq!(report.records, report.accepted, "{report:?}");
+    }
+}
+
+#[test]
+fn a_run_without_a_topic_stores_no_records() {
+    for report in all_pass(0..5, SimConfig::new) {
+        assert_eq!(report.records, 0, "{report:?}");
+    }
+}
+
+#[test]
+fn a_state_machine_kept_across_a_crash_is_caught() {
+    let found = violations(0..20, |seed| {
+        SimConfig::new(seed)
+            .with_topic()
+            .with_bug(Bug::KeepStateMachine)
+    });
+    assert!(found.len() >= 15, "caught on {} of 20 seeds", found.len());
+    for violation in &found {
+        assert_eq!(
+            violation.kind,
+            ViolationKind::StateMachineDiverged,
+            "{violation}"
+        );
+    }
+}
+
+#[test]
 fn a_violation_carries_its_seed_and_trace() {
     let mut config = SimConfig::new(3).with_bug(Bug::SkipLogSync);
     config.trace = true;

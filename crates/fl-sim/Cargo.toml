@@ -16,4 +16,5 @@ path = "src/main.rs"
 [dependencies]
 fl-types = { workspace = true }
 fl-raft = { workspace = true }
+fl-broker = { workspace = true }
 clap = { workspace = true }

@@ -4,10 +4,11 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 
+use fl_broker::TopicState;
 use fl_raft::{Config, HardState, MemLog, Message, Node, ProposeError};
 use fl_types::{LogId, LogIndex, Membership, NodeId};
 
-use crate::checker::{client_command, Checker, Violation, ViolationKind};
+use crate::checker::{client_command, topic_command, Checker, Violation, ViolationKind};
 use crate::config::{Bug, SimConfig};
 use crate::log::SimLog;
 use crate::rng::Rng;
@@ -48,6 +49,9 @@ pub struct Report {
     pub acknowledged: u64,
     /// Entries in the committed log at the end, no-ops included.
     pub committed: u64,
+    /// Records in the clients' topic at the end. Always 0 in a run
+    /// without a topic, where the state machine turns every append away.
+    pub records: u64,
     /// A hash of the committed log and the counters above. Two runs with
     /// the same configuration always produce the same fingerprint.
     pub fingerprint: u64,
@@ -98,6 +102,10 @@ struct Slot {
     /// How far the state machine has applied. Reset by a crash, because
     /// the state machine lives in memory.
     applied: LogIndex,
+    /// The node's state machine, the same one a server runs. It lives in
+    /// memory, so a crash loses it and the node rebuilds it by applying
+    /// the log again from the start.
+    state: TopicState,
     restart_at: u64,
     /// Counts restarts, so each life of a node gets a different seed.
     incarnation: u64,
@@ -211,6 +219,7 @@ impl Sim {
                     hard: HardState::default(),
                     disk: MemLog::new(),
                     applied: LogIndex::ZERO,
+                    state: TopicState::new(),
                     restart_at: 0,
                     incarnation: 0,
                     doom: None,
@@ -317,6 +326,7 @@ impl Sim {
                     ),
                 ));
             }
+            self.checker.check_state(*id, &slot.state)?;
         }
         self.check_all_logs()
     }
@@ -372,6 +382,9 @@ impl Sim {
         // Only what was synced survives.
         slot.disk = node.into_log().into_durable();
         slot.applied = LogIndex::ZERO;
+        if self.config.bug != Some(Bug::KeepStateMachine) {
+            slot.state = TopicState::new();
+        }
         slot.restart_at = self.now + downtime;
         slot.doom = None;
         slot.pending.clear();
@@ -477,7 +490,28 @@ impl Sim {
 
     fn client_proposes(&mut self) -> Result<(), Violation> {
         let target = NodeId::new(self.rng.range(1, self.config.nodes));
+        if self.config.topic && !self.checker.topic_ready() {
+            return self.create_topic_at(target);
+        }
         self.propose_to(target)
+    }
+
+    /// Asks `target` to create the clients' topic. Clients keep asking
+    /// until the topic is committed, so it can enter the log more than
+    /// once. The state machine creates it the first time only.
+    fn create_topic_at(&mut self, target: NodeId) -> Result<(), Violation> {
+        let slot = self.slots.get_mut(&target).expect("known node");
+        let Some(node) = slot.node.as_mut() else {
+            return Ok(());
+        };
+        match node.propose(topic_command()) {
+            Ok(id) => {
+                self.note(|| format!("{target} accepted the topic at {id}"));
+                self.handle_ready(target)
+            }
+            Err(ProposeError::NotLeader { .. }) => Ok(()),
+            Err(ProposeError::Storage(never)) => match never {},
+        }
     }
 
     fn propose_to(&mut self, target: NodeId) -> Result<(), Violation> {
@@ -594,6 +628,13 @@ impl Sim {
                 ));
             };
             self.checker.observe_apply(id, term, entry)?;
+            let applied = slot.state.apply(entry).map_err(|error| {
+                Violation::new(
+                    ViolationKind::StateMachineDiverged,
+                    format!("{id} could not apply {}: {error}", entry.id),
+                )
+            })?;
+            self.checker.observe_result(id, next, applied)?;
             slot.applied = next;
         }
 
@@ -679,6 +720,7 @@ impl Sim {
             accepted: self.stats.accepted,
             acknowledged: self.stats.acknowledged,
             committed: self.checker.committed().len() as u64,
+            records: self.checker.records(),
             fingerprint: 0,
         };
         report.fingerprint = self.fingerprint(&report);
@@ -697,7 +739,7 @@ impl Sim {
         for entry in self.checker.committed() {
             mix(entry.term().get());
             mix(entry.index().get());
-            mix(crate::checker::command_number(&entry.command).map_or(u64::MAX, |n| n));
+            mix(crate::checker::command_number(&entry.command).unwrap_or(u64::MAX));
         }
         for counter in [
             report.ticks,

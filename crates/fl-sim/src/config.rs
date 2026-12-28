@@ -2,9 +2,10 @@
 
 /// A deliberate mistake in the code that drives the nodes.
 ///
-/// These exist to prove that the checker can catch real bugs. Each one
-/// breaks the rule that a node's state must be on disk before it tells
-/// anyone about it.
+/// These exist to prove that the checker can catch real bugs. The first
+/// two break the rule that a node's state must be on disk before it
+/// tells anyone about it. The third breaks the rule that the state
+/// machine is rebuilt from the log.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bug {
     /// Never sync the log. A crash loses every entry the node held.
@@ -12,6 +13,10 @@ pub enum Bug {
     /// Never write the term and vote to disk. A crashed node forgets that
     /// it voted and can vote again in the same term.
     SkipHardStateWrite,
+    /// Keep the state machine across a crash, as if it were on disk. The
+    /// restarted node then applies the log from the start on top of state
+    /// that already holds it.
+    KeepStateMachine,
 }
 
 /// Settings for one run. Rates are probabilities between 0 and 1.
@@ -48,6 +53,10 @@ pub struct SimConfig {
     /// Chance, per node per tick, that its clock skips the tick. Half as
     /// often, a clock ticks twice instead.
     pub clock_skew: f64,
+    /// Create a topic before clients write, so their appends really land
+    /// in the state machine. Off by default, which keeps every run the
+    /// same as before the state machine was part of the simulator.
+    pub topic: bool,
     /// A mistake to inject, or `None` for a correct driver.
     pub bug: Option<Bug>,
     /// Keep the last few hundred events and attach them to a violation.
@@ -72,6 +81,7 @@ impl SimConfig {
             max_partition_ticks: 150,
             propose_rate: 0.3,
             clock_skew: 0.05,
+            topic: false,
             bug: None,
             trace: false,
         }
@@ -110,6 +120,13 @@ impl SimConfig {
     #[must_use]
     pub fn with_nodes(mut self, nodes: u64) -> Self {
         self.nodes = nodes;
+        self
+    }
+
+    /// The same run with a topic for the clients to write to.
+    #[must_use]
+    pub fn with_topic(mut self) -> Self {
+        self.topic = true;
         self
     }
 

@@ -1128,6 +1128,7 @@ name = "fl-sim"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "fl-broker",
  "fl-raft",
  "fl-types",
 ]

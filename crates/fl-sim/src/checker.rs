@@ -3,8 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use fl_broker::{Applied, TopicState};
 use fl_raft::MemLog;
-use fl_types::{Command, LogEntry, LogId, LogIndex, NodeId, Record, RecordBatch, Term, TopicId};
+use fl_types::{
+    Command, LogEntry, LogId, LogIndex, NodeId, Record, RecordBatch, Term, TopicId, TopicName,
+};
+
+/// Name of the topic simulated clients write to, when the run has one.
+pub(crate) const SIM_TOPIC: &str = "sim";
 
 /// Which property was broken.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,6 +31,9 @@ pub enum ViolationKind {
     /// A leader reported a proposal as committed, but the committed log
     /// holds something else at that position.
     AckedButLost,
+    /// A node's state machine answered an entry differently from the
+    /// first node to apply it, or ended up in a different state.
+    StateMachineDiverged,
     /// A node's durable term went down.
     TermWentBackwards,
     /// With every fault removed, the cluster still did not recover.
@@ -80,6 +89,13 @@ pub(crate) fn client_command(number: u64) -> Command {
     Command::Append(RecordBatch::new(TopicId::new(1), vec![record]))
 }
 
+/// Builds the command that creates the topic simulated clients write to.
+/// It gets topic id 1, the one [`client_command`] appends to.
+pub(crate) fn topic_command() -> Command {
+    let name = TopicName::new(SIM_TOPIC).expect("the simulator's topic name is valid");
+    Command::CreateTopic { name }
+}
+
 /// Reads the proposal number back out of a client command.
 pub(crate) fn command_number(command: &Command) -> Option<u64> {
     let Command::Append(batch) = command else {
@@ -105,6 +121,11 @@ pub struct Checker {
     seen_in_term: Vec<Term>,
     proposed: BTreeSet<u64>,
     committed_numbers: BTreeSet<u64>,
+    /// The real state machine, fed the committed log in order. Every
+    /// node's own state machine has to agree with it.
+    model: TopicState,
+    /// What the model answered for each committed entry.
+    results: Vec<Applied>,
 }
 
 impl Checker {
@@ -116,6 +137,63 @@ impl Checker {
     /// The committed log as observed so far.
     pub fn committed(&self) -> &[LogEntry] {
         &self.committed
+    }
+
+    /// The state machine after every committed entry seen so far.
+    pub fn model(&self) -> &TopicState {
+        &self.model
+    }
+
+    /// True once the topic simulated clients write to has been created.
+    pub fn topic_ready(&self) -> bool {
+        self.model.topic_id(SIM_TOPIC).is_some()
+    }
+
+    /// Records in the clients' topic, or 0 if the run has no topic.
+    pub fn records(&self) -> u64 {
+        self.model
+            .topic_id(SIM_TOPIC)
+            .and_then(|id| self.model.high_watermark(id))
+            .map_or(0, |offset| offset.get())
+    }
+
+    /// Checks what a node's own state machine answered for the entry at
+    /// `index`, which the node has just applied. Call it after
+    /// [`Checker::observe_apply`] for the same entry.
+    ///
+    /// Every node applies the same entries in the same order, so every
+    /// state machine must give the same answers. That includes a node
+    /// that restarted and rebuilt its state from the start of the log.
+    pub fn observe_result(
+        &self,
+        node: NodeId,
+        index: LogIndex,
+        applied: Applied,
+    ) -> Result<(), Violation> {
+        let expected = self.results.get((index.get() as usize).wrapping_sub(1));
+        if expected == Some(&applied) {
+            return Ok(());
+        }
+        Err(Violation::new(
+            ViolationKind::StateMachineDiverged,
+            format!("{node} applied {index} as {applied:?}, the first node to apply it got {expected:?}"),
+        ))
+    }
+
+    /// Checks that a node which has applied the whole committed log holds
+    /// the same state as the model.
+    pub fn check_state(&self, node: NodeId, state: &TopicState) -> Result<(), Violation> {
+        if *state == self.model {
+            return Ok(());
+        }
+        Err(Violation::new(
+            ViolationKind::StateMachineDiverged,
+            format!(
+                "{node} applied through {} and ended in a different state than the model at {}",
+                state.applied(),
+                self.model.applied()
+            ),
+        ))
     }
 
     /// The number of distinct terms that had a leader.
@@ -187,6 +265,13 @@ impl Checker {
                 ));
             }
         }
+        let applied = self.model.apply(entry).map_err(|error| {
+            Violation::new(
+                ViolationKind::StateMachineDiverged,
+                format!("the state machine refused {}: {error}", entry.id),
+            )
+        })?;
+        self.results.push(applied);
         self.committed.push(entry.clone());
         self.seen_in_term.push(node_term);
         Ok(())
@@ -290,6 +375,87 @@ mod tests {
 
     fn kind(result: Result<(), Violation>) -> ViolationKind {
         result.unwrap_err().kind
+    }
+
+    fn applied(checker: &mut Checker, entry: &LogEntry) -> Applied {
+        checker.observe_apply(n(1), entry.term(), entry).unwrap();
+        *checker.results.last().unwrap()
+    }
+
+    #[test]
+    fn the_model_follows_the_committed_log() {
+        let mut checker = checker_knowing(&[7, 8]);
+        assert!(!checker.topic_ready());
+        assert_eq!(checker.records(), 0);
+
+        // Without a topic the state machine turns an append away.
+        let lost = applied(&mut checker, &entry(1, 1, 7));
+        assert!(matches!(lost, Applied::Rejected(_)), "{lost:?}");
+
+        let topic = LogEntry::new(t(1), LogIndex::new(2), topic_command());
+        let created = applied(&mut checker, &topic);
+        assert!(
+            matches!(created, Applied::TopicCreated { .. }),
+            "{created:?}"
+        );
+        assert!(checker.topic_ready());
+
+        let stored = applied(&mut checker, &entry(1, 3, 8));
+        assert!(matches!(stored, Applied::Appended { .. }), "{stored:?}");
+        assert_eq!(checker.records(), 1);
+        assert_eq!(checker.model().applied(), LogIndex::new(3));
+    }
+
+    #[test]
+    fn a_node_that_answers_differently_is_caught() {
+        let mut checker = checker_knowing(&[7]);
+        let topic = LogEntry::new(t(1), LogIndex::new(1), topic_command());
+        let created = applied(&mut checker, &topic);
+        let stored = applied(&mut checker, &entry(1, 2, 7));
+
+        assert_eq!(
+            checker.observe_result(n(2), LogIndex::new(1), created),
+            Ok(())
+        );
+        assert_eq!(
+            checker.observe_result(n(2), LogIndex::new(2), stored),
+            Ok(())
+        );
+        // The right answers, at the wrong entries.
+        assert_eq!(
+            kind(checker.observe_result(n(3), LogIndex::new(1), stored)),
+            ViolationKind::StateMachineDiverged
+        );
+        assert_eq!(
+            kind(checker.observe_result(n(3), LogIndex::new(2), Applied::Nothing)),
+            ViolationKind::StateMachineDiverged
+        );
+        // An answer for an entry nobody has committed.
+        assert_eq!(
+            kind(checker.observe_result(n(3), LogIndex::new(3), Applied::Nothing)),
+            ViolationKind::StateMachineDiverged
+        );
+    }
+
+    #[test]
+    fn a_node_that_ends_in_another_state_is_caught() {
+        let mut checker = checker_knowing(&[7]);
+        let topic = LogEntry::new(t(1), LogIndex::new(1), topic_command());
+        let write = entry(1, 2, 7);
+        applied(&mut checker, &topic);
+        applied(&mut checker, &write);
+
+        let mut same = TopicState::new();
+        same.apply(&topic).unwrap();
+        same.apply(&write).unwrap();
+        assert_eq!(checker.check_state(n(2), &same), Ok(()));
+
+        let mut behind = TopicState::new();
+        behind.apply(&topic).unwrap();
+        assert_eq!(
+            kind(checker.check_state(n(3), &behind)),
+            ViolationKind::StateMachineDiverged
+        );
     }
 
     #[test]

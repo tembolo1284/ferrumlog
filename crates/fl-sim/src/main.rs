@@ -27,6 +27,10 @@ struct Args {
     /// How rough the faults are.
     #[arg(long, value_enum, default_value_t = Profile::Normal)]
     profile: Profile,
+    /// Create a topic first, so that client writes land in the state
+    /// machine and every node's copy of it is compared.
+    #[arg(long)]
+    topic: bool,
     /// Record recent events and print them if a run fails.
     #[arg(long)]
     trace: bool,
@@ -52,6 +56,7 @@ fn main() -> ExitCode {
     let mut crashes = 0u64;
     let mut partitions = 0u64;
     let mut elections = 0u64;
+    let mut records = 0u64;
 
     // A node reports a broken internal invariant by panicking. The
     // simulator turns that into a violation, so the default panic message
@@ -69,6 +74,7 @@ fn main() -> ExitCode {
             config.ticks = ticks;
         }
         config.trace = args.trace;
+        config.topic = args.topic;
 
         match run(config) {
             Ok(report) => {
@@ -76,6 +82,7 @@ fn main() -> ExitCode {
                 crashes += report.crashes;
                 partitions += report.partitions;
                 elections += report.leaders_elected;
+                records += report.records;
                 if args.verbose {
                     println!(
                         "seed {seed}: ok, {} committed, {} leaders, {} crashes, \
@@ -111,5 +118,8 @@ fn main() -> ExitCode {
         args.count,
         started.elapsed().as_secs_f64(),
     );
+    if args.topic {
+        println!("{records} records in the topic, the same on every node");
+    }
     ExitCode::SUCCESS
 }

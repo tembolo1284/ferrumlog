@@ -29,6 +29,12 @@
 //! * **Log matching.** Two logs that agree on the term at an index agree
 //!   on everything up to that index.
 //!
+//! Every node also runs the real state machine from `fl-broker`, and
+//! rebuilds it from the start of the log after a crash:
+//!
+//! * **Same answers.** Every node's state machine gives the same result
+//!   for each entry, and all of them end in the same state.
+//!
 //! and three properties a client relies on:
 //!
 //! * A proposal the leader reported as committed is in the committed log
