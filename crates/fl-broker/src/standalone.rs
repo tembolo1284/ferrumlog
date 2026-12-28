@@ -3,11 +3,15 @@
 use std::path::Path;
 
 use fl_storage::{Log, LogConfig};
-use fl_types::{Command, LogEntry, Offset, Record, Term, Timestamp, TopicId};
+use fl_types::{
+    Command, LogEntry, Offset, ProducerEpoch, ProducerId, Record, Term, Timestamp, TopicId,
+};
 
 use crate::error::{Error, Result};
 use crate::fetch::{FetchLimits, Fetched};
-use crate::state::{Applied, CreateTopic, Rejection, TopicInfo, TopicState};
+use crate::state::{
+    Applied, CreateTopic, IdempotentProduce, ProducerClaim, Rejection, TopicInfo, TopicState,
+};
 
 /// The result of a successful produce.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,6 +94,53 @@ impl Standalone {
             Applied::Rejected(Rejection::UnknownTopic(_)) => {
                 Err(Error::UnknownTopic(topic.to_owned()))
             }
+            _ => Err(self.unexpected("append applied as something else")),
+        }
+    }
+
+    /// Registers a producer, or registers it again. Returns its id and the
+    /// epoch its writes must carry from now on.
+    pub fn init_producer(&mut self, name: &str) -> Result<(ProducerId, ProducerEpoch)> {
+        let command = self.state.prepare_init_producer(name)?;
+        match self.commit(command)? {
+            Applied::ProducerReady { id, epoch } => Ok((id, epoch)),
+            Applied::Rejected(rejection) => Err(Error::Rejected(rejection)),
+            _ => Err(self.unexpected("init-producer applied as something else")),
+        }
+    }
+
+    /// Appends records for a registered producer. Calling it again with
+    /// the same claim and records writes nothing and returns the same
+    /// offsets.
+    ///
+    /// The flag is true if the batch was already there.
+    pub fn produce_idempotent(
+        &mut self,
+        topic: &str,
+        claim: ProducerClaim<'_>,
+        records: Vec<Record>,
+        now: Timestamp,
+    ) -> Result<(Produced, bool)> {
+        let prepared = self
+            .state
+            .prepare_idempotent_produce(topic, claim, records, now)?;
+        let command = match prepared {
+            IdempotentProduce::Duplicate {
+                base_offset, count, ..
+            } => return Ok((Produced { base_offset, count }, true)),
+            IdempotentProduce::Propose(command) => command,
+        };
+        match self.commit(command)? {
+            Applied::Appended {
+                base_offset, count, ..
+            } => Ok((Produced { base_offset, count }, false)),
+            Applied::Duplicate {
+                base_offset, count, ..
+            } => Ok((Produced { base_offset, count }, true)),
+            Applied::Rejected(Rejection::UnknownTopic(_)) => {
+                Err(Error::UnknownTopic(topic.to_owned()))
+            }
+            Applied::Rejected(rejection) => Err(Error::Rejected(rejection)),
             _ => Err(self.unexpected("append applied as something else")),
         }
     }

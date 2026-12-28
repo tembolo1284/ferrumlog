@@ -7,6 +7,19 @@
 //! u32  version
 //! u64  base index, the log index of the first entry in the file
 //! ```
+//!
+//! # Versions
+//!
+//! Version 1 holds only the commands of the first release. Version 2 may
+//! also hold the producer commands, see
+//! [`codec::needs_producer_format`]. The frames are laid out the same
+//! way in both.
+//!
+//! The version exists to protect a log from an older build. That build
+//! takes a command it cannot decode in the last segment for a torn write
+//! and cuts the log there. It refuses to open a segment whose version it
+//! does not know. So a producer command is only ever written to a
+//! version 2 segment, and the older build stops instead of cutting.
 
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -23,7 +36,16 @@ use crate::index::{self, TermRun};
 pub(crate) const HEADER_LEN: u64 = 16;
 
 const MAGIC: &[u8; 4] = b"FLSG";
-const VERSION: u32 = 1;
+
+/// The version every segment had in the first release.
+pub(crate) const VERSION_PLAIN: u32 = 1;
+
+/// The version of a segment that may hold producer commands.
+pub(crate) const VERSION_PRODUCERS: u32 = 2;
+
+fn known_version(version: u32) -> bool {
+    version == VERSION_PLAIN || version == VERSION_PRODUCERS
+}
 
 /// Path of the segment file whose first entry is `base`.
 pub(crate) fn log_path(dir: &Path, base: LogIndex) -> PathBuf {
@@ -51,6 +73,8 @@ pub(crate) struct Segment {
     /// Path of the segment file.
     pub path: PathBuf,
     file: File,
+    /// The version in the file's header.
+    version: u32,
     /// File position where each entry's frame starts.
     positions: Vec<u32>,
     /// One past the last valid byte.
@@ -71,7 +95,7 @@ pub(crate) struct Opened {
 impl Segment {
     /// Creates a new, empty segment and syncs it. The caller must sync the
     /// directory afterwards.
-    pub(crate) fn create(dir: &Path, base: LogIndex) -> Result<Segment> {
+    pub(crate) fn create(dir: &Path, base: LogIndex, version: u32) -> Result<Segment> {
         let path = log_path(dir, base);
         let file = OpenOptions::new()
             .read(true)
@@ -80,11 +104,12 @@ impl Segment {
             .truncate(true)
             .open(&path)
             .map_err(Error::io(&path))?;
-        write_header(&file, &path, base)?;
+        write_header(&file, &path, base, version)?;
         Ok(Segment {
             base,
             path,
             file,
+            version,
             positions: Vec::new(),
             end: HEADER_LEN,
         })
@@ -100,11 +125,15 @@ impl Segment {
         let file_len = file.metadata().map_err(Error::io(&path))?.len();
 
         if let Some(loaded) = index::load(&idx_path(dir, base), base, file_len) {
+            // The index says nothing about the version, and the segment
+            // may become the active one again after a truncation.
+            let version = read_version(&file, &path)?;
             return Ok(Opened {
                 segment: Segment {
                     base,
                     path,
                     file,
+                    version,
                     positions: loaded.positions,
                     end: file_len,
                 },
@@ -130,6 +159,7 @@ impl Segment {
             base,
             path,
             file,
+            version: scan.version,
             positions: scan.positions,
             end: scan.valid_end,
         };
@@ -160,7 +190,7 @@ impl Segment {
             Header::Short => {
                 // The process died while creating the file.
                 file.set_len(0).map_err(Error::io(&path))?;
-                write_header(&file, &path, base)?;
+                write_header(&file, &path, base, VERSION_PLAIN)?;
                 scan.file_len
             }
             Header::Valid => {
@@ -178,6 +208,7 @@ impl Segment {
                 base,
                 path,
                 file,
+                version: scan.version,
                 positions: scan.positions,
                 end: scan.valid_end,
             },
@@ -185,6 +216,29 @@ impl Segment {
             truncated_bytes,
             rebuilt_index: false,
         })
+    }
+
+    /// The version in the file's header.
+    pub(crate) fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Rewrites the header of an empty segment with a newer version and
+    /// syncs it.
+    pub(crate) fn upgrade(&mut self, version: u32) -> Result<()> {
+        debug_assert!(
+            self.positions.is_empty(),
+            "only an empty segment is upgraded"
+        );
+        // Only the version field is written. Four bytes inside one disk
+        // sector cannot be torn, so a crash leaves the old header or the
+        // new one.
+        self.file
+            .write_all_at(&version.to_le_bytes(), 4)
+            .map_err(Error::io(&self.path))?;
+        self.file.sync_all().map_err(Error::io(&self.path))?;
+        self.version = version;
+        Ok(())
     }
 
     /// Number of entries in the segment.
@@ -287,13 +341,24 @@ fn open_rw(path: &Path) -> Result<File> {
         .map_err(Error::io(path))
 }
 
-fn write_header(file: &File, path: &Path, base: LogIndex) -> Result<()> {
+fn write_header(file: &File, path: &Path, base: LogIndex, version: u32) -> Result<()> {
     let mut header = [0u8; HEADER_LEN as usize];
     header[0..4].copy_from_slice(MAGIC);
-    header[4..8].copy_from_slice(&VERSION.to_le_bytes());
+    header[4..8].copy_from_slice(&version.to_le_bytes());
     header[8..16].copy_from_slice(&base.get().to_le_bytes());
     file.write_all_at(&header, 0).map_err(Error::io(path))?;
     file.sync_all().map_err(Error::io(path))
+}
+
+/// Reads the version from the header of a segment that is not scanned.
+fn read_version(file: &File, path: &Path) -> Result<u32> {
+    let mut raw = [0u8; 4];
+    file.read_exact_at(&mut raw, 4).map_err(Error::io(path))?;
+    let version = u32::from_le_bytes(raw);
+    if !known_version(version) {
+        return Err(Error::corrupt(path, 0, "unsupported segment version"));
+    }
+    Ok(version)
 }
 
 enum Header {
@@ -306,6 +371,8 @@ enum Header {
 
 struct Scan {
     header: Header,
+    /// The version in the header. Meaningful only for a valid header.
+    version: u32,
     positions: Vec<u32>,
     runs: Vec<TermRun>,
     /// One past the last good frame.
@@ -320,6 +387,7 @@ fn scan(path: &Path, base: LogIndex) -> Result<Scan> {
     let bytes = fs::read(path).map_err(Error::io(path))?;
     let mut scan = Scan {
         header: Header::Valid,
+        version: VERSION_PLAIN,
         positions: Vec::new(),
         runs: Vec::new(),
         valid_end: HEADER_LEN,
@@ -335,7 +403,8 @@ fn scan(path: &Path, base: LogIndex) -> Result<Scan> {
         scan.header = Header::Invalid("bad segment magic");
         return Ok(scan);
     }
-    if bytes[4..8] != VERSION.to_le_bytes() {
+    scan.version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if !known_version(scan.version) {
         scan.header = Header::Invalid("unsupported segment version");
         return Ok(scan);
     }

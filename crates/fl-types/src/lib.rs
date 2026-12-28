@@ -17,12 +17,16 @@ mod entry;
 mod error;
 mod ids;
 mod membership;
+mod producer;
 mod record;
 mod topic;
 
 pub use entry::{Command, LogEntry};
 pub use error::{Error, Result};
-pub use ids::{LogId, LogIndex, NodeId, Offset, Term, Timestamp, TopicId};
+pub use ids::{
+    LogId, LogIndex, NodeId, Offset, ProducerEpoch, ProducerId, Sequence, Term, Timestamp, TopicId,
+};
 pub use membership::Membership;
+pub use producer::{ProducerName, ProducerStamp, MAX_PRODUCER_NAME_LEN};
 pub use record::{Record, RecordBatch, MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_RECORD_BYTES};
 pub use topic::{TopicName, MAX_TOPIC_NAME_LEN};

@@ -18,6 +18,13 @@ pub enum Error {
         /// Which rule it broke.
         reason: &'static str,
     },
+    /// A producer name broke the naming rules.
+    InvalidProducerName {
+        /// The rejected name.
+        name: String,
+        /// Which rule it broke.
+        reason: &'static str,
+    },
     /// A record's key plus value is over the limit.
     RecordTooLarge {
         /// Size of the record in bytes.
@@ -50,6 +57,9 @@ impl fmt::Display for Error {
         match self {
             Error::InvalidTopicName { name, reason } => {
                 write!(f, "invalid topic name {name:?}: {reason}")
+            }
+            Error::InvalidProducerName { name, reason } => {
+                write!(f, "invalid producer name {name:?}: {reason}")
             }
             Error::RecordTooLarge { size, max } => {
                 write!(f, "record is {size} bytes, limit is {max}")

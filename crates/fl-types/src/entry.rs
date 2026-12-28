@@ -3,6 +3,7 @@
 use crate::error::Result;
 use crate::ids::{LogId, LogIndex, Term};
 use crate::membership::Membership;
+use crate::producer::ProducerName;
 use crate::record::RecordBatch;
 use crate::topic::TopicName;
 
@@ -21,6 +22,13 @@ pub enum Command {
     },
     /// Replaces the cluster membership.
     Reconfigure(Membership),
+    /// Registers a producer, or registers it again. Applying it assigns
+    /// the producer its `ProducerId` the first time and raises its epoch
+    /// every time after that.
+    InitProducer {
+        /// Name of the producer.
+        name: ProducerName,
+    },
 }
 
 impl Command {
@@ -31,6 +39,7 @@ impl Command {
             Command::Append(_) => "append",
             Command::CreateTopic { .. } => "create_topic",
             Command::Reconfigure(_) => "reconfigure",
+            Command::InitProducer { .. } => "init_producer",
         }
     }
 
@@ -39,8 +48,11 @@ impl Command {
     pub fn validate(&self) -> Result<()> {
         match self {
             Command::Append(batch) => batch.validate(),
-            // TopicName and Membership are validated on construction.
-            Command::Noop | Command::CreateTopic { .. } | Command::Reconfigure(_) => Ok(()),
+            // Names and memberships are validated on construction.
+            Command::Noop
+            | Command::CreateTopic { .. }
+            | Command::Reconfigure(_)
+            | Command::InitProducer { .. } => Ok(()),
         }
     }
 }
@@ -93,6 +105,8 @@ mod tests {
         assert_eq!(Command::Append(batch).kind(), "append");
         assert_eq!(Command::CreateTopic { name }.kind(), "create_topic");
         assert_eq!(Command::Reconfigure(members).kind(), "reconfigure");
+        let name = ProducerName::new("planck-audit").unwrap();
+        assert_eq!(Command::InitProducer { name }.kind(), "init_producer");
     }
 
     #[test]

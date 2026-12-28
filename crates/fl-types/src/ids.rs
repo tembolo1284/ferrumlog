@@ -85,6 +85,27 @@ newtype!(
 );
 
 newtype!(
+    /// Identifies a producer. Assigned by the state machine when the
+    /// producer first registers, so every node agrees on it.
+    ProducerId(u32),
+    "producer#"
+);
+
+newtype!(
+    /// Counts how many times a producer has registered. A write that
+    /// carries an older epoch comes from an instance that was replaced.
+    ProducerEpoch(u32),
+    "epoch#"
+);
+
+newtype!(
+    /// The position of a batch among the batches one producer writes to
+    /// one topic. The first batch has sequence 0.
+    Sequence(u64),
+    "seq#"
+);
+
+newtype!(
     /// Milliseconds since the Unix epoch.
     ///
     /// This crate never reads the clock. Callers convert from a
@@ -158,6 +179,30 @@ impl Offset {
     #[must_use]
     pub fn advance(self, count: u64) -> Offset {
         Offset(self.0.checked_add(count).expect("offset overflow"))
+    }
+}
+
+impl ProducerEpoch {
+    /// The epoch a producer gets when it registers for the first time.
+    pub const FIRST: ProducerEpoch = ProducerEpoch(1);
+
+    /// The following epoch, or `None` if the counter is exhausted.
+    #[inline]
+    #[must_use]
+    pub fn next(self) -> Option<ProducerEpoch> {
+        self.0.checked_add(1).map(ProducerEpoch)
+    }
+}
+
+impl Sequence {
+    /// The sequence of the first batch a producer writes to a topic.
+    pub const ZERO: Sequence = Sequence(0);
+
+    /// The following sequence, or `None` if the counter is exhausted.
+    #[inline]
+    #[must_use]
+    pub fn next(self) -> Option<Sequence> {
+        self.0.checked_add(1).map(Sequence)
     }
 }
 

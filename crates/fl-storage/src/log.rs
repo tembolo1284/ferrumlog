@@ -109,7 +109,11 @@ impl Log {
         let mut recovery = RecoveryReport::default();
 
         if bases.is_empty() {
-            segments.push(Segment::create(&dir, LogIndex::FIRST)?);
+            segments.push(Segment::create(
+                &dir,
+                LogIndex::FIRST,
+                segment::VERSION_PLAIN,
+            )?);
             fsutil::sync_dir(&dir)?;
         }
 
@@ -261,6 +265,18 @@ impl Log {
         let mut lens = Vec::with_capacity(entries.len());
         for entry in entries {
             lens.push(codec::encode_frame(entry, &mut bytes)?);
+        }
+
+        // A producer command must never land in a segment that an older
+        // build would open, because that build would cut the log at it.
+        // See the segment module.
+        let needs_producers = entries.iter().any(codec::needs_producer_format);
+        if needs_producers && self.active().version() < segment::VERSION_PRODUCERS {
+            if self.active().count() > 0 {
+                self.roll_as(segment::VERSION_PRODUCERS)?;
+            } else {
+                self.active_mut().upgrade(segment::VERSION_PRODUCERS)?;
+            }
         }
 
         // Write the frames in chunks, one chunk per segment.
@@ -474,6 +490,13 @@ impl Log {
     /// then its index is written, and only then does the new file appear.
     /// So any segment that is not the last one is always fully on disk.
     fn roll(&mut self) -> Result<()> {
+        // A log that has moved to the newer version stays on it.
+        let version = self.active().version();
+        self.roll_as(version)
+    }
+
+    /// Seals the active segment and starts a new one with `version`.
+    fn roll_as(&mut self, version: u32) -> Result<()> {
         let (base, next) = {
             let active = self.active();
             (active.base, active.next_index())
@@ -484,7 +507,7 @@ impl Log {
         active.sync()?;
         active.write_index(&self.dir, &runs)?;
 
-        let segment = Segment::create(&self.dir, next)?;
+        let segment = Segment::create(&self.dir, next, version)?;
         fsutil::sync_dir(&self.dir)?;
         self.segments.push(segment);
         self.dirty = false;
@@ -530,7 +553,7 @@ mod tests {
     use super::*;
     use crate::segment::{idx_path, log_path};
     use crate::testutil::{entries, entry, TempDir};
-    use fl_types::Command;
+    use fl_types::{Command, ProducerEpoch, ProducerId, ProducerName, ProducerStamp, Sequence};
     use std::fs::OpenOptions;
     use std::io::Write;
 
@@ -628,6 +651,8 @@ mod tests {
                 idx(4),
                 Command::Reconfigure(Membership::new([1, 2, 3].map(NodeId::new)).unwrap()),
             ),
+            init_producer(2, 5),
+            stamped(2, 6, 0),
         ];
         let mut log = Log::open(dir.path(), LogConfig::default()).unwrap();
         log.append(&want).unwrap();
@@ -1129,5 +1154,206 @@ mod tests {
                 Err(Error::InvalidConfig(_))
             ));
         }
+    }
+
+    // ---- segment versions and producer commands --------------------------
+
+    /// The version in a segment file's header.
+    fn version_of(dir: &TempDir, base: u64) -> u32 {
+        let bytes = fs::read(log_path(dir.path(), idx(base))).unwrap();
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+    }
+
+    fn init_producer(term: u64, index: u64) -> LogEntry {
+        let name = ProducerName::new("planck-audit").unwrap();
+        LogEntry::new(Term::new(term), idx(index), Command::InitProducer { name })
+    }
+
+    /// Like `entry`, with a producer stamp. The stamp makes the frame 16
+    /// bytes longer.
+    fn stamped(term: u64, index: u64, sequence: u64) -> LogEntry {
+        let mut plain = entry(term, index, VALUE);
+        if let Command::Append(batch) = &mut plain.command {
+            batch.producer = Some(ProducerStamp {
+                producer: ProducerId::new(1),
+                epoch: ProducerEpoch::FIRST,
+                sequence: Sequence::new(sequence),
+            });
+        }
+        plain
+    }
+
+    #[test]
+    fn ordinary_entries_keep_the_original_segment_version() {
+        let dir = TempDir::new("log-v1-stays");
+        let mut log = Log::open(dir.path(), small()).unwrap();
+        log.append(&entries(1, 1, 10, VALUE)).unwrap();
+        assert_eq!(log.segment_count(), 3);
+        for base in [1, 5, 9] {
+            assert_eq!(version_of(&dir, base), 1, "segment {base}");
+        }
+    }
+
+    #[test]
+    fn a_producer_command_starts_a_newer_segment() {
+        let dir = TempDir::new("log-v2-roll");
+        let mut want = entries(1, 1, 2, VALUE);
+        want.push(init_producer(1, 3));
+        want.push(stamped(1, 4, 0));
+        want.push(entry(1, 5, VALUE));
+        {
+            let mut log = Log::open(dir.path(), small()).unwrap();
+            log.append(&want[..2]).unwrap();
+            assert_eq!(log.segment_count(), 1);
+
+            // The segment had room, and still a new one is started.
+            log.append(&want[2..]).unwrap();
+            assert_eq!(log.segment_count(), 2);
+            assert_eq!(read_all(&log), want);
+        }
+        assert_eq!(version_of(&dir, 1), 1);
+        assert_eq!(version_of(&dir, 3), 2);
+        // The older segment was sealed properly, index and all.
+        assert!(idx_path(dir.path(), idx(1)).is_file());
+
+        let log = Log::open(dir.path(), small()).unwrap();
+        assert_eq!(read_all(&log), want);
+        assert_eq!(
+            log.recovery(),
+            RecoveryReport {
+                segments: 2,
+                entries: 5,
+                truncated_bytes: 0,
+                rebuilt_indexes: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_batch_that_mixes_both_goes_to_the_newer_segment_whole() {
+        let dir = TempDir::new("log-v2-mixed");
+        let mut log = Log::open(dir.path(), small()).unwrap();
+        log.append(&[entry(1, 1, VALUE)]).unwrap();
+        let batch = vec![entry(1, 2, VALUE), stamped(1, 3, 0)];
+        log.append(&batch).unwrap();
+        assert_eq!(log.segment_count(), 2);
+        assert_eq!(version_of(&dir, 1), 1);
+        assert_eq!(version_of(&dir, 2), 2);
+        assert_eq!(log.read(idx(2), usize::MAX, usize::MAX).unwrap(), batch);
+    }
+
+    #[test]
+    fn an_empty_segment_is_upgraded_in_place() {
+        let dir = TempDir::new("log-v2-inplace");
+        let want = vec![init_producer(1, 1), stamped(1, 2, 0)];
+        {
+            let mut log = Log::open(dir.path(), LogConfig::default()).unwrap();
+            assert_eq!(version_of(&dir, 1), 1);
+            log.append(&want).unwrap();
+            assert_eq!(log.segment_count(), 1);
+        }
+        assert_eq!(version_of(&dir, 1), 2);
+        let log = Log::open(dir.path(), LogConfig::default()).unwrap();
+        assert_eq!(read_all(&log), want);
+    }
+
+    #[test]
+    fn a_log_on_the_newer_version_stays_on_it() {
+        let dir = TempDir::new("log-v2-sticky");
+        let mut log = Log::open(dir.path(), small()).unwrap();
+        log.append(&[init_producer(1, 1)]).unwrap();
+        log.append(&entries(1, 2, 12, VALUE)).unwrap();
+        assert!(log.segment_count() >= 3);
+        drop(log);
+
+        let bases: Vec<u64> = list_bases(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(LogIndex::get)
+            .collect();
+        for base in bases {
+            assert_eq!(version_of(&dir, base), 2, "segment {base}");
+        }
+    }
+
+    #[test]
+    fn truncating_back_into_an_older_segment_rolls_again() {
+        let dir = TempDir::new("log-v2-truncate");
+        let mut log = Log::open(dir.path(), small()).unwrap();
+        log.append(&entries(1, 1, 2, VALUE)).unwrap();
+        log.append(&[stamped(1, 3, 0)]).unwrap();
+        assert_eq!(log.segment_count(), 2);
+
+        // A new leader disagrees from index 2 on. The newer segment goes,
+        // and the older one is written to again.
+        log.truncate_suffix(idx(2)).unwrap();
+        assert_eq!(log.segment_count(), 1);
+        log.append(&[entry(2, 2, VALUE)]).unwrap();
+        assert_eq!(log.segment_count(), 1);
+        assert_eq!(version_of(&dir, 1), 1);
+
+        // The next producer command must again start a newer segment.
+        log.append(&[stamped(2, 3, 0)]).unwrap();
+        assert_eq!(log.segment_count(), 2);
+        assert_eq!(version_of(&dir, 1), 1);
+        assert_eq!(version_of(&dir, 3), 2);
+        drop(log);
+
+        let log = Log::open(dir.path(), small()).unwrap();
+        assert_eq!(log.last_id(), LogId::new(Term::new(2), idx(3)));
+        assert_eq!(
+            read_all(&log),
+            vec![entry(1, 1, VALUE), entry(2, 2, VALUE), stamped(2, 3, 0)]
+        );
+    }
+
+    #[test]
+    fn a_sealed_newer_segment_reopens_through_its_index() {
+        let dir = TempDir::new("log-v2-sealed");
+        let mut want = vec![init_producer(1, 1)];
+        want.extend((0..9).map(|n| stamped(1, n + 2, n)));
+        {
+            let mut log = Log::open(dir.path(), small()).unwrap();
+            log.append(&want).unwrap();
+            assert!(log.segment_count() >= 3);
+        }
+        let log = Log::open(dir.path(), small()).unwrap();
+        assert_eq!(log.recovery().rebuilt_indexes, 0);
+        assert_eq!(read_all(&log), want);
+    }
+
+    #[test]
+    fn an_unknown_segment_version_is_refused() {
+        // An active segment is always scanned.
+        let dir = TempDir::new("log-v3-active");
+        {
+            let mut log = Log::open(dir.path(), LogConfig::default()).unwrap();
+            log.append(&entries(1, 1, 2, VALUE)).unwrap();
+        }
+        let path = log_path(dir.path(), idx(1));
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            Log::open(dir.path(), LogConfig::default()),
+            Err(Error::Corrupt { offset: 0, .. })
+        ));
+        // Nothing was cut off.
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        // A sealed segment is opened through its index, and is refused too.
+        let dir = TempDir::new("log-v3-sealed");
+        {
+            let mut log = Log::open(dir.path(), small()).unwrap();
+            log.append(&entries(1, 1, 10, VALUE)).unwrap();
+        }
+        let path = log_path(dir.path(), idx(1));
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            Log::open(dir.path(), small()),
+            Err(Error::Corrupt { offset: 0, .. })
+        ));
     }
 }

@@ -4,6 +4,8 @@ use std::fmt;
 
 use fl_types::LogIndex;
 
+use crate::state::Rejection;
+
 /// Result alias for this crate's [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -17,6 +19,10 @@ pub enum Error {
     Invalid(fl_types::Error),
     /// The cluster already has the maximum number of topics.
     TooManyTopics,
+    /// The request named a producer that has not registered.
+    UnknownProducer(String),
+    /// The state machine would refuse the request, for the reason given.
+    Rejected(Rejection),
     /// The log could not be read or written.
     Storage(fl_storage::Error),
     /// An entry was applied out of order. Entries must be applied one at a
@@ -43,6 +49,8 @@ impl fmt::Display for Error {
             Error::UnknownTopic(name) => write!(f, "topic {name:?} does not exist"),
             Error::Invalid(e) => write!(f, "{e}"),
             Error::TooManyTopics => f.write_str("the topic limit has been reached"),
+            Error::UnknownProducer(name) => write!(f, "producer {name:?} is not registered"),
+            Error::Rejected(rejection) => write!(f, "{rejection}"),
             Error::Storage(e) => write!(f, "{e}"),
             Error::OutOfOrder { expected, got } => {
                 write!(f, "apply out of order: expected {expected}, got {got}")

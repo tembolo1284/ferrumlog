@@ -21,6 +21,21 @@ message RecordBatch {
   repeated Record records = 2;
 }
 
+// Who wrote a batch, and where it falls in that producer's writes to the
+// topic. The state machine uses it to recognize a batch it has already
+// applied.
+message ProducerStamp {
+  uint32 producer_id = 1;
+  uint32 epoch = 2;
+  uint64 sequence = 3;
+}
+
+// A batch that carries a producer stamp.
+message StampedAppend {
+  ProducerStamp producer = 1;
+  RecordBatch batch = 2;
+}
+
 // The set of voting nodes in the cluster.
 message Membership {
   repeated uint64 voters = 1;
@@ -41,15 +56,26 @@ message CreateTopicCommand {
   string name = 1;
 }
 
+// A command that registers a producer, or registers it again.
+message InitProducerCommand {
+  string name = 1;
+}
+
 // One entry in the replicated log.
 message Entry {
   uint64 term = 1;
   uint64 index = 2;
   // Exactly one command must be set.
+  //
+  // The producer commands are separate arms on purpose. A node built
+  // before they existed sees no command at all and rejects the entry,
+  // instead of storing a stamped batch as an ordinary one.
   oneof command {
     NoopCommand noop = 3;
     RecordBatch append = 4;
     CreateTopicCommand create_topic = 5;
     Membership reconfigure = 6;
+    InitProducerCommand init_producer = 7;
+    StampedAppend stamped_append = 8;
   }
 }

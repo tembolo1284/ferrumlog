@@ -57,6 +57,7 @@ pub fn entry_size(entry: &LogEntry) -> usize {
         Command::Append(batch) => batch.payload_len(),
         Command::CreateTopic { name } => name.as_str().len(),
         Command::Reconfigure(members) => members.len() * 8,
+        Command::InitProducer { name } => name.as_str().len(),
     }
 }
 

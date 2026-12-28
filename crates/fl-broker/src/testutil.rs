@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fl_types::{
-    Command, LogEntry, LogIndex, Membership, NodeId, Record, RecordBatch, Term, TopicId, TopicName,
+    Command, LogEntry, LogIndex, Membership, NodeId, ProducerEpoch, ProducerId, ProducerName,
+    ProducerStamp, Record, RecordBatch, Sequence, Term, TopicId, TopicName,
 };
 
 /// A scratch directory that is deleted when dropped.
@@ -62,5 +63,37 @@ pub(crate) fn append(index: u64, topic: u32, count: usize) -> LogEntry {
         .map(|position| Record::new(format!("{index}:{position}")))
         .collect();
     let batch = RecordBatch::new(TopicId::new(topic), records);
+    entry(index, Command::Append(batch))
+}
+
+/// A producer registration entry.
+pub(crate) fn init(index: u64, name: &str) -> LogEntry {
+    let name = ProducerName::new(name).unwrap();
+    entry(index, Command::InitProducer { name })
+}
+
+/// Where a stamped test batch comes from: producer id, epoch, sequence.
+pub(crate) fn stamp(producer: u32, epoch: u32, sequence: u64) -> ProducerStamp {
+    ProducerStamp {
+        producer: ProducerId::new(producer),
+        epoch: ProducerEpoch::new(epoch),
+        sequence: Sequence::new(sequence),
+    }
+}
+
+/// A stamped append of `count` records to topic `topic`. Each value is
+/// `"p<producer>:<sequence>:<position in batch>"`. It does not depend on
+/// the log index, so sending the batch again gives the same records.
+pub(crate) fn stamped(index: u64, topic: u32, stamp: ProducerStamp, count: usize) -> LogEntry {
+    let records = (0..count)
+        .map(|position| {
+            Record::new(format!(
+                "p{}:{}:{position}",
+                stamp.producer.get(),
+                stamp.sequence.get()
+            ))
+        })
+        .collect();
+    let batch = RecordBatch::new(TopicId::new(topic), records).with_producer(stamp);
     entry(index, Command::Append(batch))
 }

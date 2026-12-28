@@ -1,13 +1,16 @@
 //! The deterministic state machine: topics and their offset indexes.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use fl_storage::Log;
 use fl_types::{
-    Command, LogEntry, LogIndex, Offset, Record, RecordBatch, Timestamp, TopicId, TopicName,
+    Command, LogEntry, LogIndex, Offset, ProducerEpoch, ProducerId, ProducerName, ProducerStamp,
+    Record, RecordBatch, Sequence, Timestamp, TopicId, TopicName,
 };
 
 use crate::error::{Error, Result};
+use crate::producers::{fingerprint, ProducerInfo, Producers, Verdict, MAX_PRODUCERS};
 
 /// Largest number of topics a cluster may hold.
 pub const MAX_TOPICS: usize = 10_000;
@@ -52,6 +55,23 @@ pub enum Applied {
         /// Number of records appended.
         count: u32,
     },
+    /// A stamped batch that was applied before arrived again. Nothing was
+    /// appended. These are the offsets it got the first time.
+    Duplicate {
+        /// The topic written to.
+        topic: TopicId,
+        /// Offset given to the first record the first time.
+        base_offset: Offset,
+        /// Number of records the batch has.
+        count: u32,
+    },
+    /// A producer registered.
+    ProducerReady {
+        /// The producer's id.
+        id: ProducerId,
+        /// The epoch its writes must carry from now on.
+        epoch: ProducerEpoch,
+    },
     /// The command was valid log content but could not take effect. It is
     /// skipped the same way on every node.
     Rejected(Rejection),
@@ -64,6 +84,84 @@ pub enum Rejection {
     UnknownTopic(TopicId),
     /// A create-topic arrived with [`MAX_TOPICS`] topics already present.
     TopicLimit,
+    /// A stamped batch named a producer id that is not registered.
+    UnknownProducer(ProducerId),
+    /// A stamped batch carried an epoch other than the producer's current
+    /// one. A newer instance of the producer has registered since.
+    ProducerFenced {
+        /// The producer's current epoch.
+        current: ProducerEpoch,
+    },
+    /// A stamped batch skipped ahead. The batches before it have not been
+    /// applied.
+    OutOfSequence {
+        /// The sequence the next batch must carry.
+        expected: Sequence,
+    },
+    /// A stamped batch is older than the last one applied. It was applied
+    /// once already, and its offsets are no longer kept.
+    SequenceCommitted {
+        /// Sequence of the last batch applied.
+        last: Sequence,
+    },
+    /// A stamped batch repeats the last sequence with different records.
+    SequenceConflict,
+    /// No room for another producer, or for another producer and topic
+    /// pair.
+    ProducerLimit,
+}
+
+impl fmt::Display for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Rejection::UnknownTopic(id) => write!(f, "{id} does not exist"),
+            Rejection::TopicLimit => f.write_str("the topic limit has been reached"),
+            Rejection::UnknownProducer(id) => write!(f, "{id} is not registered"),
+            Rejection::ProducerFenced { current } => write!(
+                f,
+                "the producer has registered again and is now at {current}"
+            ),
+            Rejection::OutOfSequence { expected } => {
+                write!(f, "the batch is out of sequence, expected {expected}")
+            }
+            Rejection::SequenceCommitted { last } => write!(
+                f,
+                "the batch was already committed, the producer is at {last}"
+            ),
+            Rejection::SequenceConflict => {
+                f.write_str("the sequence was already used for different records")
+            }
+            Rejection::ProducerLimit => f.write_str("the producer limit has been reached"),
+        }
+    }
+}
+
+/// The producer's side of a write that is safe to send again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProducerClaim<'a> {
+    /// The producer's name.
+    pub name: &'a str,
+    /// The epoch the producer was given when it last registered.
+    pub epoch: ProducerEpoch,
+    /// Position of the batch among this producer's batches for the topic.
+    pub sequence: Sequence,
+}
+
+/// The outcome of [`TopicState::prepare_idempotent_produce`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum IdempotentProduce {
+    /// Propose this command. The state machine settles it when it is
+    /// applied.
+    Propose(Command),
+    /// The batch was applied before. Nothing needs to be proposed.
+    Duplicate {
+        /// The topic written to.
+        topic: TopicId,
+        /// Offset given to the first record the first time.
+        base_offset: Offset,
+        /// Number of records the batch has.
+        count: u32,
+    },
 }
 
 /// The outcome of [`TopicState::prepare_create_topic`].
@@ -116,6 +214,8 @@ pub struct TopicState {
     topics: Vec<Topic>,
     /// A `BTreeMap` so iteration order is the same on every node.
     by_name: BTreeMap<String, TopicId>,
+    /// Registered producers and how far each has written.
+    producers: Producers,
     /// Index of the last entry applied.
     applied: LogIndex,
 }
@@ -188,9 +288,18 @@ impl TopicState {
     pub fn prepare_produce(
         &self,
         topic: &str,
-        mut records: Vec<Record>,
+        records: Vec<Record>,
         now: Timestamp,
     ) -> Result<Command> {
+        self.prepare_batch(topic, records, now).map(Command::Append)
+    }
+
+    fn prepare_batch(
+        &self,
+        topic: &str,
+        mut records: Vec<Record>,
+        now: Timestamp,
+    ) -> Result<RecordBatch> {
         let id = self
             .topic_id(topic)
             .ok_or_else(|| Error::UnknownTopic(topic.to_owned()))?;
@@ -201,7 +310,85 @@ impl TopicState {
         }
         let batch = RecordBatch::new(id, records);
         batch.validate()?;
-        Ok(Command::Append(batch))
+        Ok(batch)
+    }
+
+    /// Number of registered producers.
+    pub fn producer_count(&self) -> usize {
+        self.producers.len()
+    }
+
+    /// Looks a producer up by name.
+    pub fn producer_id(&self, name: &str) -> Option<ProducerId> {
+        self.producers.id(name)
+    }
+
+    /// A producer's epoch and how far it has written to each topic.
+    pub fn producer(&self, id: ProducerId) -> Option<ProducerInfo> {
+        self.producers.info(id)
+    }
+
+    /// Checks a registration request and builds the command to propose.
+    ///
+    /// This only reads the state. The producer has its new epoch once the
+    /// returned command has been committed and applied.
+    pub fn prepare_init_producer(&self, name: &str) -> Result<Command> {
+        let name = ProducerName::new(name)?;
+        let is_new = self.producers.id(name.as_str()).is_none();
+        if is_new && self.producers.len() >= MAX_PRODUCERS {
+            return Err(Error::Rejected(Rejection::ProducerLimit));
+        }
+        Ok(Command::InitProducer { name })
+    }
+
+    /// Checks a produce request that carries a producer's claim, and says
+    /// what to do about it.
+    ///
+    /// The answer comes from what has been applied so far. Three things
+    /// are certain from that alone and are settled here without proposing
+    /// anything: a repeat of the last batch applied, a batch older than
+    /// that, and an epoch that is not the current one.
+    ///
+    /// Anything else is proposed, including a sequence that looks like it
+    /// skips ahead. The batches in between may be in the log and not yet
+    /// applied, so only [`TopicState::apply`] can judge it.
+    ///
+    /// The caller must have applied every entry committed before it began
+    /// to lead. Otherwise the producer or its current epoch may be
+    /// missing here.
+    pub fn prepare_idempotent_produce(
+        &self,
+        topic: &str,
+        claim: ProducerClaim<'_>,
+        records: Vec<Record>,
+        now: Timestamp,
+    ) -> Result<IdempotentProduce> {
+        let batch = self.prepare_batch(topic, records, now)?;
+        let producer = self
+            .producers
+            .id(claim.name)
+            .ok_or_else(|| Error::UnknownProducer(claim.name.to_owned()))?;
+        let stamp = ProducerStamp {
+            producer,
+            epoch: claim.epoch,
+            sequence: claim.sequence,
+        };
+        // `validate` capped the record count far below `u32::MAX`.
+        let count = batch.records.len() as u32;
+        let verdict = self
+            .producers
+            .check(stamp, batch.topic, count, fingerprint(&batch.records));
+        match verdict {
+            Verdict::Duplicate { base_offset, count } => Ok(IdempotentProduce::Duplicate {
+                topic: batch.topic,
+                base_offset,
+                count,
+            }),
+            Verdict::Append | Verdict::Reject(Rejection::OutOfSequence { .. }) => Ok(
+                IdempotentProduce::Propose(Command::Append(batch.with_producer(stamp))),
+            ),
+            Verdict::Reject(rejection) => Err(Error::Rejected(rejection)),
+        }
     }
 
     /// Applies one committed entry.
@@ -225,6 +412,7 @@ impl TopicState {
         let applied = match &entry.command {
             Command::Noop | Command::Reconfigure(_) => Applied::Nothing,
             Command::CreateTopic { name } => self.apply_create(name),
+            Command::InitProducer { name } => self.producers.register(name),
             Command::Append(batch) => self.apply_append(batch, entry.index()),
         };
         self.applied = entry.index();
@@ -261,9 +449,32 @@ impl TopicState {
         if count == 0 {
             return Applied::Nothing;
         }
+        // A stamped batch is appended only if the producer table says it
+        // is the next one. This is the check that keeps a batch sent
+        // twice from being written twice, and it runs on every node.
+        let stamped = batch
+            .producer
+            .map(|stamp| (stamp, fingerprint(&batch.records)));
+        if let Some((stamp, fingerprint)) = stamped {
+            match self.producers.check(stamp, batch.topic, count, fingerprint) {
+                Verdict::Append => {}
+                Verdict::Duplicate { base_offset, count } => {
+                    return Applied::Duplicate {
+                        topic: batch.topic,
+                        base_offset,
+                        count,
+                    };
+                }
+                Verdict::Reject(rejection) => return Applied::Rejected(rejection),
+            }
+        }
         let base = topic.next_offset;
         topic.batches.push(BatchRef { base, index, count });
         topic.next_offset = base.advance(u64::from(count));
+        if let Some((stamp, fingerprint)) = stamped {
+            self.producers
+                .record(stamp, batch.topic, base, count, fingerprint);
+        }
         Applied::Appended {
             topic: batch.topic,
             base_offset: base,

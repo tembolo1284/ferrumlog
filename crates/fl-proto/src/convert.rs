@@ -6,8 +6,9 @@
 use std::fmt;
 
 use fl_types::{
-    Command, LogEntry, LogId, LogIndex, Membership, NodeId, Record, RecordBatch, Term, Timestamp,
-    TopicId, TopicName,
+    Command, LogEntry, LogId, LogIndex, Membership, NodeId, ProducerEpoch, ProducerId,
+    ProducerName, ProducerStamp, Record, RecordBatch, Sequence, Term, Timestamp, TopicId,
+    TopicName,
 };
 
 use crate::pb;
@@ -77,6 +78,9 @@ impl From<pb::Record> for Record {
 
 // ---- RecordBatch ----
 
+/// The wire batch has no room for a producer stamp. A stamped batch
+/// travels as [`pb::StampedAppend`], which the entry conversion below
+/// takes care of.
 impl From<RecordBatch> for pb::RecordBatch {
     fn from(batch: RecordBatch) -> Self {
         pb::RecordBatch {
@@ -92,6 +96,28 @@ impl From<pb::RecordBatch> for RecordBatch {
             TopicId::new(batch.topic_id),
             batch.records.into_iter().map(Into::into).collect(),
         )
+    }
+}
+
+// ---- ProducerStamp ----
+
+impl From<ProducerStamp> for pb::ProducerStamp {
+    fn from(stamp: ProducerStamp) -> Self {
+        pb::ProducerStamp {
+            producer_id: stamp.producer.get(),
+            epoch: stamp.epoch.get(),
+            sequence: stamp.sequence.get(),
+        }
+    }
+}
+
+impl From<pb::ProducerStamp> for ProducerStamp {
+    fn from(stamp: pb::ProducerStamp) -> Self {
+        ProducerStamp {
+            producer: ProducerId::new(stamp.producer_id),
+            epoch: ProducerEpoch::new(stamp.epoch),
+            sequence: Sequence::new(stamp.sequence),
+        }
     }
 }
 
@@ -145,11 +171,20 @@ impl From<LogEntry> for pb::Entry {
         use pb::entry::Command as Wire;
         let command = match entry.command {
             Command::Noop => Wire::Noop(pb::NoopCommand {}),
-            Command::Append(batch) => Wire::Append(batch.into()),
+            Command::Append(batch) => match batch.producer {
+                None => Wire::Append(batch.into()),
+                Some(stamp) => Wire::StampedAppend(pb::StampedAppend {
+                    producer: Some(stamp.into()),
+                    batch: Some(batch.into()),
+                }),
+            },
             Command::CreateTopic { name } => Wire::CreateTopic(pb::CreateTopicCommand {
                 name: name.into_string(),
             }),
             Command::Reconfigure(membership) => Wire::Reconfigure((&membership).into()),
+            Command::InitProducer { name } => Wire::InitProducer(pb::InitProducerCommand {
+                name: name.into_string(),
+            }),
         };
         pb::Entry {
             term: entry.id.term.get(),
@@ -172,6 +207,18 @@ impl TryFrom<pb::Entry> for LogEntry {
                 name: TopicName::new(create.name)?,
             },
             Some(Wire::Reconfigure(membership)) => Command::Reconfigure(membership.try_into()?),
+            Some(Wire::InitProducer(init)) => Command::InitProducer {
+                name: ProducerName::new(init.name)?,
+            },
+            Some(Wire::StampedAppend(stamped)) => {
+                let stamp = stamped
+                    .producer
+                    .ok_or(ConvertError::MissingField("StampedAppend.producer"))?;
+                let batch = stamped
+                    .batch
+                    .ok_or(ConvertError::MissingField("StampedAppend.batch"))?;
+                Command::Append(RecordBatch::from(batch).with_producer(stamp.into()))
+            }
         };
         Ok(LogEntry::new(
             Term::new(entry.term),
@@ -236,7 +283,112 @@ mod tests {
                 LogIndex::new(u64::MAX),
                 Command::Reconfigure(members),
             ),
+            LogEntry::new(
+                Term::new(3),
+                LogIndex::new(4),
+                Command::InitProducer {
+                    name: ProducerName::new("planck-audit").unwrap(),
+                },
+            ),
+            stamped_entry(),
         ]
+    }
+
+    fn stamped_entry() -> LogEntry {
+        let batch = RecordBatch::new(TopicId::new(7), vec![Record::new("fill")]).with_producer(
+            ProducerStamp {
+                producer: ProducerId::new(2),
+                epoch: ProducerEpoch::new(5),
+                sequence: Sequence::new(41),
+            },
+        );
+        LogEntry::new(Term::new(3), LogIndex::new(5), Command::Append(batch))
+    }
+
+    /// `Entry` as a node built before producers existed declares it.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldEntry {
+        #[prost(uint64, tag = "1")]
+        term: u64,
+        #[prost(uint64, tag = "2")]
+        index: u64,
+        #[prost(oneof = "OldCommand", tags = "3, 4, 5, 6")]
+        command: Option<OldCommand>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    enum OldCommand {
+        #[prost(message, tag = "3")]
+        Noop(pb::NoopCommand),
+        #[prost(message, tag = "4")]
+        Append(pb::RecordBatch),
+        #[prost(message, tag = "5")]
+        CreateTopic(pb::CreateTopicCommand),
+        #[prost(message, tag = "6")]
+        Reconfigure(pb::Membership),
+    }
+
+    #[test]
+    fn an_older_node_sees_no_command_in_a_producer_entry() {
+        // If it saw an ordinary append it would store the batch without
+        // its stamp, and its state would drift from the other nodes.
+        for entry in &sample_entries()[4..] {
+            let bytes = pb::Entry::from(entry.clone()).encode_to_vec();
+            let old = OldEntry::decode(bytes.as_slice()).unwrap();
+            assert_eq!(old.index, entry.index().get());
+            assert_eq!(old.command, None, "{}", entry.command.kind());
+        }
+        // An ordinary append still reads the way it always did.
+        let plain = &sample_entries()[2];
+        let bytes = pb::Entry::from(plain.clone()).encode_to_vec();
+        let old = OldEntry::decode(bytes.as_slice()).unwrap();
+        assert!(matches!(old.command, Some(OldCommand::Append(_))));
+    }
+
+    #[test]
+    fn a_stamped_append_needs_both_parts() {
+        let wire = |producer, batch| pb::Entry {
+            term: 1,
+            index: 1,
+            command: Some(pb::entry::Command::StampedAppend(pb::StampedAppend {
+                producer,
+                batch,
+            })),
+        };
+        let stamp = pb::ProducerStamp {
+            producer_id: 1,
+            epoch: 1,
+            sequence: 0,
+        };
+        let batch = pb::RecordBatch {
+            topic_id: 1,
+            records: vec![],
+        };
+        assert_eq!(
+            LogEntry::try_from(wire(None, Some(batch))),
+            Err(ConvertError::MissingField("StampedAppend.producer"))
+        );
+        assert_eq!(
+            LogEntry::try_from(wire(Some(stamp), None)),
+            Err(ConvertError::MissingField("StampedAppend.batch"))
+        );
+    }
+
+    #[test]
+    fn bad_producer_name_is_rejected() {
+        let wire = pb::Entry {
+            term: 1,
+            index: 1,
+            command: Some(pb::entry::Command::InitProducer(pb::InitProducerCommand {
+                name: "not a valid name".into(),
+            })),
+        };
+        assert!(matches!(
+            LogEntry::try_from(wire),
+            Err(ConvertError::Invalid(
+                fl_types::Error::InvalidProducerName { .. }
+            ))
+        ));
     }
 
     #[test]

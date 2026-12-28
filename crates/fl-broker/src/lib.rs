@@ -14,6 +14,10 @@
 //!   [`TopicState::prepare_produce`] validate a client request and turn it
 //!   into a [`fl_types::Command`] to be proposed. They do not change
 //!   anything.
+//! * [`TopicState::prepare_init_producer`] and
+//!   [`TopicState::prepare_idempotent_produce`] do the same for a producer
+//!   that wants its writes to be safe to send again. The `producers`
+//!   module has the rules.
 //! * [`TopicState::fetch`] reads records by topic and offset.
 //! * [`Standalone`] wires the above to a [`fl_storage::Log`] for a
 //!   single-node deployment with no replication.
@@ -37,13 +41,20 @@
 
 mod error;
 mod fetch;
+mod producers;
 mod standalone;
 mod state;
 
+#[cfg(test)]
+mod producer_tests;
 #[cfg(test)]
 mod testutil;
 
 pub use error::{Error, Result};
 pub use fetch::{FetchLimits, Fetched, FetchedRecord};
+pub use producers::{ProducerInfo, ProducerTopic, MAX_PRODUCERS, MAX_PRODUCER_ROWS};
 pub use standalone::{Produced, Standalone};
-pub use state::{Applied, CreateTopic, Rejection, TopicInfo, TopicState, MAX_TOPICS};
+pub use state::{
+    Applied, CreateTopic, IdempotentProduce, ProducerClaim, Rejection, TopicInfo, TopicState,
+    MAX_TOPICS,
+};

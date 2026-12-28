@@ -766,11 +766,37 @@ fn outcome(applied: &Applied) -> Result<WriteOutcome, Status> {
         Applied::Appended {
             base_offset, count, ..
         } => Ok(WriteOutcome::Produced(Produced { base_offset, count })),
+        // A repeat of a batch that is already in the topic. The client
+        // gets the offsets it was given the first time.
+        Applied::Duplicate {
+            base_offset, count, ..
+        } => Ok(WriteOutcome::Produced(Produced { base_offset, count })),
         Applied::Rejected(Rejection::TopicLimit) => Err(to_status(&Error::TooManyTopics)),
         Applied::Rejected(Rejection::UnknownTopic(id)) => {
             Err(Status::not_found(format!("{id} does not exist")))
         }
+        Applied::Rejected(rejection) => Err(rejection_status(&rejection)),
+        // No request this node accepts registers a producer yet.
+        Applied::ProducerReady { .. } => {
+            Err(Status::internal("the write produced an unexpected result"))
+        }
         Applied::Nothing => Err(Status::internal("the write had no effect")),
+    }
+}
+
+/// Maps a refusal by the state machine to the gRPC status a client sees.
+///
+/// Every code here is one the client library treats as final, so a
+/// refused write is never sent again on its own.
+fn rejection_status(rejection: &Rejection) -> Status {
+    let message = rejection.to_string();
+    match rejection {
+        Rejection::UnknownTopic(_) | Rejection::UnknownProducer(_) => Status::not_found(message),
+        Rejection::TopicLimit | Rejection::ProducerLimit => Status::resource_exhausted(message),
+        Rejection::ProducerFenced { .. } => Status::failed_precondition(message),
+        Rejection::OutOfSequence { .. } => Status::out_of_range(message),
+        Rejection::SequenceCommitted { .. } => Status::already_exists(message),
+        Rejection::SequenceConflict => Status::invalid_argument(message),
     }
 }
 
@@ -778,7 +804,8 @@ fn outcome(applied: &Applied) -> Result<WriteOutcome, Status> {
 pub(crate) fn to_status(error: &Error) -> Status {
     let message = error.to_string();
     match error {
-        Error::UnknownTopic(_) => Status::not_found(message),
+        Error::UnknownTopic(_) | Error::UnknownProducer(_) => Status::not_found(message),
+        Error::Rejected(rejection) => rejection_status(rejection),
         Error::Invalid(_) => Status::invalid_argument(message),
         Error::TooManyTopics => Status::resource_exhausted(message),
         Error::Storage(_) | Error::OutOfOrder { .. } | Error::Inconsistent { .. } => {
@@ -988,6 +1015,67 @@ mod tests {
             Some(Code::NotFound)
         );
         assert_eq!(code(Applied::Nothing), Some(Code::Internal));
+    }
+
+    #[test]
+    fn a_repeated_batch_answers_with_its_first_offsets() {
+        let repeat = Applied::Duplicate {
+            topic: TopicId::new(1),
+            base_offset: Offset::new(7),
+            count: 3,
+        };
+        match outcome(&repeat) {
+            Ok(WriteOutcome::Produced(produced)) => {
+                assert_eq!(produced.base_offset, Offset::new(7));
+                assert_eq!(produced.count, 3);
+            }
+            _ => panic!("expected a produce result"),
+        }
+    }
+
+    #[test]
+    fn producer_refusals_get_distinct_final_codes() {
+        use fl_types::{ProducerEpoch, ProducerId, Sequence};
+
+        let cases = [
+            (
+                Rejection::UnknownProducer(ProducerId::new(4)),
+                Code::NotFound,
+            ),
+            (
+                Rejection::ProducerFenced {
+                    current: ProducerEpoch::new(2),
+                },
+                Code::FailedPrecondition,
+            ),
+            (
+                Rejection::OutOfSequence {
+                    expected: Sequence::new(5),
+                },
+                Code::OutOfRange,
+            ),
+            (
+                Rejection::SequenceCommitted {
+                    last: Sequence::new(5),
+                },
+                Code::AlreadyExists,
+            ),
+            (Rejection::SequenceConflict, Code::InvalidArgument),
+            (Rejection::ProducerLimit, Code::ResourceExhausted),
+        ];
+        for (rejection, code) in cases {
+            // Applied from the log, and refused before proposing, must
+            // give the client the same answer.
+            let applied = outcome(&Applied::Rejected(rejection)).err().unwrap();
+            let refused = to_status(&Error::Rejected(rejection));
+            assert_eq!(applied.code(), code, "{rejection:?}");
+            assert_eq!(refused.code(), code, "{rejection:?}");
+            assert_eq!(applied.message(), refused.message());
+            // None of these is a redirect to another node.
+            assert!(!redirect::is_not_leader(&applied), "{rejection:?}");
+        }
+        let unknown = to_status(&Error::UnknownProducer("pauli".into()));
+        assert_eq!(unknown.code(), Code::NotFound);
     }
 
     #[test]

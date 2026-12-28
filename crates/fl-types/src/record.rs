@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::ids::{Timestamp, TopicId};
+use crate::producer::ProducerStamp;
 
 /// Largest allowed record, counting key and value bytes.
 pub const MAX_RECORD_BYTES: usize = 1 << 20;
@@ -79,12 +80,27 @@ pub struct RecordBatch {
     pub topic: TopicId,
     /// The records, in the order they will appear in the topic.
     pub records: Vec<Record>,
+    /// Who wrote the batch and where it falls in that producer's writes
+    /// to the topic. Set only when the producer asked for a write that is
+    /// safe to send again. `None` for an ordinary write.
+    pub producer: Option<ProducerStamp>,
 }
 
 impl RecordBatch {
     /// Builds a batch. Call [`RecordBatch::validate`] before proposing it.
     pub fn new(topic: TopicId, records: Vec<Record>) -> Self {
-        RecordBatch { topic, records }
+        RecordBatch {
+            topic,
+            records,
+            producer: None,
+        }
+    }
+
+    /// Marks the batch as one a producer may safely send again.
+    #[must_use]
+    pub fn with_producer(mut self, stamp: ProducerStamp) -> Self {
+        self.producer = Some(stamp);
+        self
     }
 
     /// Number of records.
@@ -159,6 +175,24 @@ mod tests {
                 max: MAX_RECORD_BYTES
             })
         );
+    }
+
+    #[test]
+    fn a_batch_is_unstamped_unless_asked() {
+        use crate::ids::{ProducerEpoch, ProducerId, Sequence};
+
+        let plain = RecordBatch::new(topic(), vec![Record::new("x")]);
+        assert_eq!(plain.producer, None);
+
+        let stamp = ProducerStamp {
+            producer: ProducerId::new(3),
+            epoch: ProducerEpoch::FIRST,
+            sequence: Sequence::new(9),
+        };
+        let stamped = plain.clone().with_producer(stamp);
+        assert_eq!(stamped.producer, Some(stamp));
+        assert_eq!(stamped.records, plain.records);
+        assert_ne!(stamped, plain);
     }
 
     #[test]

@@ -39,7 +39,7 @@ impl TopicName {
     }
 }
 
-fn check(name: &str) -> std::result::Result<(), &'static str> {
+pub(crate) fn check(name: &str) -> std::result::Result<(), &'static str> {
     if name.is_empty() {
         return Err("must not be empty");
     }
