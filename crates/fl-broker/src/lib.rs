@@ -55,6 +55,5 @@ pub use fetch::{FetchLimits, Fetched, FetchedRecord};
 pub use producers::{ProducerInfo, ProducerTopic, MAX_PRODUCERS, MAX_PRODUCER_ROWS};
 pub use standalone::{Produced, Standalone};
 pub use state::{
-    Applied, CreateTopic, IdempotentProduce, ProducerClaim, Rejection, TopicInfo, TopicState,
-    MAX_TOPICS,
+    Applied, CreateTopic, IdempotentProduce, Rejection, TopicInfo, TopicState, MAX_TOPICS,
 };

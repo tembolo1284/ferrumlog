@@ -4,14 +4,13 @@ use std::path::Path;
 
 use fl_storage::{Log, LogConfig};
 use fl_types::{
-    Command, LogEntry, Offset, ProducerEpoch, ProducerId, Record, Term, Timestamp, TopicId,
+    Command, LogEntry, Offset, ProducerEpoch, ProducerId, ProducerStamp, Record, Term, Timestamp,
+    TopicId,
 };
 
 use crate::error::{Error, Result};
 use crate::fetch::{FetchLimits, Fetched};
-use crate::state::{
-    Applied, CreateTopic, IdempotentProduce, ProducerClaim, Rejection, TopicInfo, TopicState,
-};
+use crate::state::{Applied, CreateTopic, IdempotentProduce, Rejection, TopicInfo, TopicState};
 
 /// The result of a successful produce.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,20 +109,20 @@ impl Standalone {
     }
 
     /// Appends records for a registered producer. Calling it again with
-    /// the same claim and records writes nothing and returns the same
+    /// the same stamp and records writes nothing and returns the same
     /// offsets.
     ///
     /// The flag is true if the batch was already there.
     pub fn produce_idempotent(
         &mut self,
         topic: &str,
-        claim: ProducerClaim<'_>,
+        stamp: ProducerStamp,
         records: Vec<Record>,
         now: Timestamp,
     ) -> Result<(Produced, bool)> {
         let prepared = self
             .state
-            .prepare_idempotent_produce(topic, claim, records, now)?;
+            .prepare_idempotent_produce(topic, stamp, records, now)?;
         let command = match prepared {
             IdempotentProduce::Duplicate {
                 base_offset, count, ..

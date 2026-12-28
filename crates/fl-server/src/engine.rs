@@ -804,7 +804,7 @@ fn rejection_status(rejection: &Rejection) -> Status {
 pub(crate) fn to_status(error: &Error) -> Status {
     let message = error.to_string();
     match error {
-        Error::UnknownTopic(_) | Error::UnknownProducer(_) => Status::not_found(message),
+        Error::UnknownTopic(_) => Status::not_found(message),
         Error::Rejected(rejection) => rejection_status(rejection),
         Error::Invalid(_) => Status::invalid_argument(message),
         Error::TooManyTopics => Status::resource_exhausted(message),
@@ -1074,8 +1074,6 @@ mod tests {
             // None of these is a redirect to another node.
             assert!(!redirect::is_not_leader(&applied), "{rejection:?}");
         }
-        let unknown = to_status(&Error::UnknownProducer("pauli".into()));
-        assert_eq!(unknown.code(), Code::NotFound);
     }
 
     #[test]

@@ -8,10 +8,7 @@ use fl_types::{
 
 use crate::producers::{ProducerTopic, MAX_PRODUCERS, MAX_PRODUCER_ROWS};
 use crate::testutil::{append, create, init, stamp, stamped, TempDir};
-use crate::{
-    Applied, Error, FetchLimits, IdempotentProduce, ProducerClaim, Rejection, Standalone,
-    TopicState,
-};
+use crate::{Applied, Error, FetchLimits, IdempotentProduce, Rejection, Standalone, TopicState};
 
 fn ts(ms: u64) -> Timestamp {
     Timestamp::from_millis(ms)
@@ -133,13 +130,11 @@ fn the_producer_limit_holds() {
         Applied::Rejected(Rejection::ProducerLimit)
     );
     assert_eq!(state.producer_count(), MAX_PRODUCERS);
-    assert!(matches!(
-        state.prepare_init_producer("another"),
-        Err(Error::Rejected(Rejection::ProducerLimit))
-    ));
+    // Preparing does not judge the limit. This node may be behind, so
+    // only applying can.
+    assert!(state.prepare_init_producer("another").is_ok());
 
     // A producer that already exists can still register again.
-    assert!(state.prepare_init_producer("p7").is_ok());
     assert_eq!(
         state.apply(&init(index + 1, "p7")).unwrap(),
         Applied::ProducerReady {
@@ -519,12 +514,9 @@ fn the_row_limit_holds() {
 
 // ---- preparing a request --------------------------------------------------
 
-fn claim(epoch: u32, sequence: u64) -> ProducerClaim<'static> {
-    ProducerClaim {
-        name: "planck",
-        epoch: ProducerEpoch::new(epoch),
-        sequence: Sequence::new(sequence),
-    }
+/// A stamp from `planck`, producer 1.
+fn claim(epoch: u32, sequence: u64) -> ProducerStamp {
+    stamp(1, epoch, sequence)
 }
 
 /// `ready()` with sequences 0 and 1 applied to `audit`, two records each.
@@ -554,8 +546,8 @@ fn prepare_answers_a_repeat_without_proposing() {
 #[test]
 fn prepare_refuses_what_can_never_be_applied() {
     let state = two_batches();
-    let prepare = |claim: ProducerClaim<'_>, records: Vec<Record>| {
-        state.prepare_idempotent_produce("audit", claim, records, ts(9))
+    let prepare = |stamp: ProducerStamp, records: Vec<Record>| {
+        state.prepare_idempotent_produce("audit", stamp, records, ts(9))
     };
     let last = records_of(stamp(1, 1, 1), 2);
 
@@ -568,20 +560,11 @@ fn prepare_refuses_what_can_never_be_applied() {
         Err(Error::Rejected(Rejection::SequenceCommitted { last }))
             if last == Sequence::new(1)
     ));
-    for epoch in [0, 2] {
-        assert!(matches!(
-            prepare(claim(epoch, 1), last.clone()),
-            Err(Error::Rejected(Rejection::ProducerFenced { current }))
-                if current == ProducerEpoch::FIRST
-        ));
-    }
-    let stranger = ProducerClaim {
-        name: "pauli",
-        ..claim(1, 0)
-    };
+    // An epoch older than the one on record can never become current.
     assert!(matches!(
-        prepare(stranger, last.clone()),
-        Err(Error::UnknownProducer(name)) if name == "pauli"
+        prepare(claim(0, 1), last.clone()),
+        Err(Error::Rejected(Rejection::ProducerFenced { current }))
+            if current == ProducerEpoch::FIRST
     ));
     assert!(matches!(
         state.prepare_idempotent_produce("nope", claim(1, 2), last, ts(9)),
@@ -651,6 +634,81 @@ fn prepare_leaves_a_gap_for_apply_to_judge() {
             expected: Sequence::new(2)
         })
     );
+}
+
+/// Prepares `stamp` against `state`, expects a proposal, and applies it.
+fn propose_and_apply(state: &mut TopicState, stamp: ProducerStamp) -> Applied {
+    let records = records_of(stamp, 1);
+    let prepared = state
+        .prepare_idempotent_produce("audit", stamp, records, ts(9))
+        .unwrap();
+    let IdempotentProduce::Propose(command) = prepared else {
+        panic!("expected a proposal for {stamp:?}, got {prepared:?}");
+    };
+    let entry = LogEntry::new(Term::new(1), LogIndex::new(next_index(state)), command);
+    state.apply(&entry).unwrap()
+}
+
+#[test]
+fn prepare_leaves_what_this_node_may_be_behind_on_for_apply() {
+    // A leader that has been replaced and does not know it yet still
+    // answers from its own state. A newer epoch or an unknown producer
+    // may only mean that the registration has not reached it, so it
+    // must not turn the producer away on its own.
+    let mut state = two_batches();
+    assert_eq!(
+        propose_and_apply(&mut state, claim(2, 2)),
+        Applied::Rejected(Rejection::ProducerFenced {
+            current: ProducerEpoch::FIRST
+        })
+    );
+    assert_eq!(
+        propose_and_apply(&mut state, stamp(9, 1, 0)),
+        Applied::Rejected(Rejection::UnknownProducer(ProducerId::new(9)))
+    );
+}
+
+#[test]
+fn a_node_that_is_behind_refuses_nothing_it_has_not_seen() {
+    // `behind` stopped applying before the producer registered again
+    // and wrote batch 2 under epoch 2. `current` has all of it.
+    let behind = two_batches();
+    let mut current = behind.clone();
+    let index = next_index(&current);
+    assert_eq!(
+        current.apply(&init(index, "planck")).unwrap(),
+        Applied::ProducerReady {
+            id: ProducerId::new(1),
+            epoch: ProducerEpoch::new(2)
+        }
+    );
+    assert_eq!(put(&mut current, 1, stamp(1, 2, 2), 1), appended(1, 4, 1));
+
+    // The next batch under the new epoch. The node that is behind
+    // proposes it, which goes nowhere. The current one appends it.
+    let next = stamp(1, 2, 3);
+    let prepare = |state: &TopicState| {
+        state.prepare_idempotent_produce("audit", next, records_of(next, 1), ts(9))
+    };
+    assert!(matches!(
+        prepare(&behind),
+        Ok(IdempotentProduce::Propose(_))
+    ));
+    assert!(matches!(
+        prepare(&current),
+        Ok(IdempotentProduce::Propose(_))
+    ));
+    assert_eq!(put(&mut current, 1, next, 1), appended(1, 5, 1));
+
+    // What the node that is behind does refuse is refused by the
+    // current one as well.
+    let old = stamp(1, 1, 0);
+    for state in [&behind, &current] {
+        assert!(matches!(
+            state.prepare_idempotent_produce("audit", old, records_of(old, 2), ts(9)),
+            Err(Error::Rejected(_))
+        ));
+    }
 }
 
 // ---- through the log on disk ----------------------------------------------

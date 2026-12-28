@@ -10,7 +10,7 @@ use fl_types::{
 };
 
 use crate::error::{Error, Result};
-use crate::producers::{fingerprint, ProducerInfo, Producers, Verdict, MAX_PRODUCERS};
+use crate::producers::{fingerprint, ProducerInfo, Producers, Verdict};
 
 /// Largest number of topics a cluster may hold.
 pub const MAX_TOPICS: usize = 10_000;
@@ -136,15 +136,18 @@ impl fmt::Display for Rejection {
     }
 }
 
-/// The producer's side of a write that is safe to send again.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ProducerClaim<'a> {
-    /// The producer's name.
-    pub name: &'a str,
-    /// The epoch the producer was given when it last registered.
-    pub epoch: ProducerEpoch,
-    /// Position of the batch among this producer's batches for the topic.
-    pub sequence: Sequence,
+/// True if a refusal read from what has been applied so far still holds
+/// after any number of further entries.
+fn holds_for_good(stamp: ProducerStamp, rejection: Rejection) -> bool {
+    match rejection {
+        Rejection::SequenceCommitted { .. } | Rejection::SequenceConflict => true,
+        Rejection::ProducerFenced { current } => stamp.epoch < current,
+        Rejection::UnknownTopic(_)
+        | Rejection::TopicLimit
+        | Rejection::UnknownProducer(_)
+        | Rejection::OutOfSequence { .. }
+        | Rejection::ProducerLimit => false,
+    }
 }
 
 /// The outcome of [`TopicState::prepare_idempotent_produce`].
@@ -330,49 +333,41 @@ impl TopicState {
 
     /// Checks a registration request and builds the command to propose.
     ///
-    /// This only reads the state. The producer has its new epoch once the
-    /// returned command has been committed and applied.
+    /// Only the name is checked here. Whether there is room for another
+    /// producer is decided when the command is applied, because a leader
+    /// that has just been replaced cannot know who registered since. The
+    /// producer has its new epoch once the returned command has been
+    /// committed and applied.
     pub fn prepare_init_producer(&self, name: &str) -> Result<Command> {
         let name = ProducerName::new(name)?;
-        let is_new = self.producers.id(name.as_str()).is_none();
-        if is_new && self.producers.len() >= MAX_PRODUCERS {
-            return Err(Error::Rejected(Rejection::ProducerLimit));
-        }
         Ok(Command::InitProducer { name })
     }
 
-    /// Checks a produce request that carries a producer's claim, and says
+    /// Checks a produce request that carries a producer's stamp, and says
     /// what to do about it.
     ///
-    /// The answer comes from what has been applied so far. Three things
-    /// are certain from that alone and are settled here without proposing
-    /// anything: a repeat of the last batch applied, a batch older than
-    /// that, and an epoch that is not the current one.
+    /// The answer comes from what has been applied so far, and this node
+    /// may be behind: a leader that has just been replaced still answers
+    /// until it finds out. So only what stays true however much is
+    /// committed afterwards is settled here without proposing anything.
+    /// Sequences and epochs only go up, which makes four things certain:
+    /// a repeat of the last batch applied, the same sequence with other
+    /// records, a batch older than the last one, and an epoch older than
+    /// the one on record.
     ///
-    /// Anything else is proposed, including a sequence that looks like it
-    /// skips ahead. The batches in between may be in the log and not yet
-    /// applied, so only [`TopicState::apply`] can judge it.
-    ///
-    /// The caller must have applied every entry committed before it began
-    /// to lead. Otherwise the producer or its current epoch may be
-    /// missing here.
+    /// Anything else is proposed and judged by [`TopicState::apply`]:
+    /// a sequence that looks like it skips ahead, an epoch newer than the
+    /// one on record, a producer id that is not known here, and a full
+    /// table. If this node was behind, the command never commits and the
+    /// producer hears nothing, which it treats like any lost answer.
     pub fn prepare_idempotent_produce(
         &self,
         topic: &str,
-        claim: ProducerClaim<'_>,
+        stamp: ProducerStamp,
         records: Vec<Record>,
         now: Timestamp,
     ) -> Result<IdempotentProduce> {
         let batch = self.prepare_batch(topic, records, now)?;
-        let producer = self
-            .producers
-            .id(claim.name)
-            .ok_or_else(|| Error::UnknownProducer(claim.name.to_owned()))?;
-        let stamp = ProducerStamp {
-            producer,
-            epoch: claim.epoch,
-            sequence: claim.sequence,
-        };
         // `validate` capped the record count far below `u32::MAX`.
         let count = batch.records.len() as u32;
         let verdict = self
@@ -384,10 +379,12 @@ impl TopicState {
                 base_offset,
                 count,
             }),
-            Verdict::Append | Verdict::Reject(Rejection::OutOfSequence { .. }) => Ok(
-                IdempotentProduce::Propose(Command::Append(batch.with_producer(stamp))),
-            ),
-            Verdict::Reject(rejection) => Err(Error::Rejected(rejection)),
+            Verdict::Reject(rejection) if holds_for_good(stamp, rejection) => {
+                Err(Error::Rejected(rejection))
+            }
+            Verdict::Append | Verdict::Reject(_) => Ok(IdempotentProduce::Propose(
+                Command::Append(batch.with_producer(stamp)),
+            )),
         }
     }
 
