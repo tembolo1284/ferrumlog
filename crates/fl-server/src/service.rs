@@ -73,7 +73,7 @@ impl fl_proto::Log for LogService {
                     created,
                 }))
             }
-            WriteOutcome::Produced(_) => Err(unexpected()),
+            _ => Err(unexpected()),
         }
     }
 
@@ -110,7 +110,7 @@ impl fl_proto::Log for LogService {
         };
         let result = match self.engine.write(op).await {
             Ok(WriteOutcome::Produced(produced)) => Ok(produced),
-            Ok(WriteOutcome::TopicCreated { .. }) => Err(unexpected()),
+            Ok(_) => Err(unexpected()),
             Err(status) => Err(status),
         };
         self.metrics
@@ -131,6 +131,33 @@ impl fl_proto::Log for LogService {
                 self.metrics.produce_err.inc();
                 Err(status)
             }
+        }
+    }
+
+    async fn init_producer(
+        &self,
+        request: Request<pb::InitProducerRequest>,
+    ) -> Result<Response<pb::InitProducerResponse>, Status> {
+        let name = request.into_inner().name;
+        match self.engine.write(WriteOp::InitProducer { name }).await? {
+            WriteOutcome::ProducerReady(registered) => {
+                let progress = registered
+                    .topics
+                    .into_iter()
+                    .map(|topic| pb::ProducerProgress {
+                        topic: topic.topic,
+                        last_sequence: topic.last_sequence.get(),
+                        last_base_offset: topic.last_base_offset.get(),
+                        last_count: topic.last_count,
+                    })
+                    .collect();
+                Ok(Response::new(pb::InitProducerResponse {
+                    producer_id: registered.id.get(),
+                    epoch: registered.epoch.get(),
+                    progress,
+                }))
+            }
+            _ => Err(unexpected()),
         }
     }
 

@@ -57,6 +57,7 @@ use fl_proto::redirect::{self, LeaderHint};
 use fl_raft::{Node, ProposeError, Ready, Role};
 use fl_storage::{HardStateStore, Log, LogConfig, SyncPolicy};
 use fl_types::{Command, LogId, LogIndex, NodeId, Offset, Record, Term, Timestamp, TopicId};
+use fl_types::{ProducerEpoch, ProducerId, Sequence};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
@@ -85,12 +86,33 @@ const MAX_BYTES_PER_MESSAGE: usize = 1 << 20;
 pub(crate) enum WriteOp {
     CreateTopic { name: String },
     Produce { topic: String, records: Vec<Record> },
+    InitProducer { name: String },
 }
 
 /// The result of a committed write.
 pub(crate) enum WriteOutcome {
     TopicCreated { id: TopicId, created: bool },
     Produced(Produced),
+    ProducerReady(Registered),
+}
+
+/// What a registration gives the producer: who it is now, and how far it
+/// had written when the registration was applied.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Registered {
+    pub id: ProducerId,
+    pub epoch: ProducerEpoch,
+    /// One item per topic the producer has written to, in topic id order.
+    pub topics: Vec<TopicProgress>,
+}
+
+/// The last batch a producer wrote to one topic.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct TopicProgress {
+    pub topic: String,
+    pub last_sequence: Sequence,
+    pub last_base_offset: Offset,
+    pub last_count: u32,
 }
 
 type WriteReply = oneshot::Sender<Result<WriteOutcome, Status>>;
@@ -584,6 +606,9 @@ impl Driver {
                     .prepare_produce(&topic, records, now)
                     .map(Prepared::Propose)
             }
+            WriteOp::InitProducer { name } => {
+                state.prepare_init_producer(&name).map(Prepared::Propose)
+            }
         }
     }
 
@@ -639,14 +664,18 @@ impl Driver {
         // Skipping the rest matters at startup, when the whole log is
         // replayed.
         let wanted_from = self.pending.front().map(|pending| pending.id.index);
-        let mut results: Vec<Applied> = Vec::new();
+        let mut results: Vec<Option<Result<WriteOutcome, Status>>> = Vec::new();
         {
             // The state first and the log second, as in `Engine::read`.
             let mut state = write_lock(&self.state);
             let log = self.log.read();
-            state.apply_through(&log, commit, |entry, applied| {
+            state.apply_through_with(&log, commit, |state, entry, applied| {
                 if wanted_from.is_some_and(|from| entry.index() >= from) {
-                    results.push(*applied);
+                    // The answer is worked out here, with the state as
+                    // this entry left it. A registration reports how far
+                    // the producer had written, and entries applied after
+                    // it must not show up in that.
+                    results.push(Some(outcome(state, applied)));
                 }
             })?;
             self.metrics.topics.set(state.topic_count() as u64);
@@ -668,8 +697,12 @@ impl Driver {
             let ours = self.log.read().term(pending.id.index) == Some(pending.id.term);
             let result = if ours {
                 let offset = wanted_from.map_or(0, |from| pending.id.index.entries_since(from));
-                match usize::try_from(offset).ok().and_then(|at| results.get(at)) {
-                    Some(applied) => outcome(applied),
+                let answer = usize::try_from(offset)
+                    .ok()
+                    .and_then(|at| results.get_mut(at))
+                    .and_then(Option::take);
+                match answer {
+                    Some(result) => result,
                     None => Err(Status::internal("a committed write has no result")),
                 }
             } else {
@@ -761,7 +794,9 @@ enum Prepared {
 }
 
 /// Turns what applying an entry did into the answer for its client.
-fn outcome(applied: &Applied) -> Result<WriteOutcome, Status> {
+///
+/// `state` is the topic state right after that entry was applied.
+fn outcome(state: &TopicState, applied: &Applied) -> Result<WriteOutcome, Status> {
     match *applied {
         Applied::TopicCreated { id, created } => Ok(WriteOutcome::TopicCreated { id, created }),
         Applied::Appended {
@@ -777,12 +812,32 @@ fn outcome(applied: &Applied) -> Result<WriteOutcome, Status> {
             Err(Status::not_found(format!("{id} does not exist")))
         }
         Applied::Rejected(rejection) => Err(rejection_status(&rejection)),
-        // No request this node accepts registers a producer yet.
-        Applied::ProducerReady { .. } => {
-            Err(Status::internal("the write produced an unexpected result"))
-        }
+        Applied::ProducerReady { id, epoch } => Ok(WriteOutcome::ProducerReady(Registered {
+            id,
+            epoch,
+            topics: progress(state, id),
+        })),
         Applied::Nothing => Err(Status::internal("the write had no effect")),
     }
+}
+
+/// How far a producer has written to each topic, as `state` has it.
+fn progress(state: &TopicState, id: ProducerId) -> Vec<TopicProgress> {
+    let Some(info) = state.producer(id) else {
+        return Vec::new();
+    };
+    info.topics
+        .iter()
+        .filter_map(|row| {
+            let name = state.topic_name(row.topic)?;
+            Some(TopicProgress {
+                topic: name.as_str().to_owned(),
+                last_sequence: row.last_sequence,
+                last_base_offset: row.last_base_offset,
+                last_count: row.last_count,
+            })
+        })
+        .collect()
 }
 
 /// Maps a refusal by the state machine to the gRPC status a client sees.
@@ -850,6 +905,19 @@ mod tests {
     use super::*;
     use clap::Parser;
     use tonic::Code;
+
+    /// These results need nothing from the state, so an empty one does.
+    fn outcome(applied: &Applied) -> Result<WriteOutcome, Status> {
+        super::outcome(&TopicState::new(), applied)
+    }
+
+    async fn register(engine: &Engine, name: &str) -> Result<Registered, Status> {
+        let name = name.to_owned();
+        match engine.write(WriteOp::InitProducer { name }).await? {
+            WriteOutcome::ProducerReady(registered) => Ok(registered),
+            _ => panic!("expected a registration"),
+        }
+    }
 
     fn produce(value: &str) -> WriteOp {
         WriteOp::Produce {
@@ -968,6 +1036,107 @@ mod tests {
         assert_eq!(topics[0].high_watermark, Offset::new(1));
         close(&engine, handle).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_producer_registers_and_registers_again() {
+        let (engine, handle, _metrics, dir) = open("init-producer").await;
+
+        let first = register(&engine, "planck-audit").await.unwrap();
+        assert_eq!(first.id, ProducerId::new(1));
+        assert_eq!(first.epoch, ProducerEpoch::FIRST);
+        assert!(first.topics.is_empty());
+
+        // The same name again is the same producer, one epoch later.
+        let again = register(&engine, "planck-audit").await.unwrap();
+        assert_eq!(again.id, first.id);
+        assert_eq!(again.epoch, ProducerEpoch::new(2));
+
+        let other = register(&engine, "pauli-fills").await.unwrap();
+        assert_eq!(other.id, ProducerId::new(2));
+        assert_eq!(other.epoch, ProducerEpoch::FIRST);
+
+        // A bad name is turned down before anything is proposed, and
+        // it is not a refusal of a producer.
+        let before = engine.snapshot().await.unwrap().applied;
+        let refused = register(&engine, "bad name").await.unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument);
+        assert_eq!(producer_error::from_status(&refused), None);
+        assert_eq!(engine.snapshot().await.unwrap().applied, before);
+        close(&engine, handle).await;
+
+        // Producers are in the log, so a restart keeps them.
+        let config = Config::parse_from(["fl-server", "--data-dir", dir.to_str().unwrap()]);
+        let peers = Arc::new(PeerMap::single(NodeId::new(1), "unused"));
+        let (engine, handle) = Engine::open(
+            &config,
+            peers,
+            Arc::new(Metrics::default()),
+            Shutdown::new(),
+        )
+        .await
+        .unwrap();
+        let back = register(&engine, "planck-audit").await.unwrap();
+        assert_eq!(back.id, first.id);
+        assert_eq!(back.epoch, ProducerEpoch::new(3));
+        close(&engine, handle).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_registration_reports_what_the_producer_wrote() {
+        use fl_types::{LogEntry, ProducerName, ProducerStamp, RecordBatch, TopicName};
+
+        fn apply(state: &mut TopicState, command: Command) -> Applied {
+            let entry = LogEntry::new(Term::new(1), state.applied().next(), command);
+            state.apply(&entry).unwrap()
+        }
+        let topic = |name: &str| Command::CreateTopic {
+            name: TopicName::new(name).unwrap(),
+        };
+        let init = || Command::InitProducer {
+            name: ProducerName::new("planck").unwrap(),
+        };
+        let batch = |epoch: u32, sequence: u64, count: usize| {
+            let records = (0..count).map(|i| Record::new(format!("r{i}"))).collect();
+            let stamp = ProducerStamp {
+                producer: ProducerId::new(1),
+                epoch: ProducerEpoch::new(epoch),
+                sequence: Sequence::new(sequence),
+            };
+            // `fills` is the second topic.
+            Command::Append(RecordBatch::new(TopicId::new(2), records).with_producer(stamp))
+        };
+        let registered =
+            |state: &TopicState, applied: Applied| match super::outcome(state, &applied) {
+                Ok(WriteOutcome::ProducerReady(registered)) => registered,
+                _ => panic!("expected a registration"),
+            };
+
+        let mut state = TopicState::new();
+        apply(&mut state, topic("audit"));
+        apply(&mut state, topic("fills"));
+        let ready = apply(&mut state, init());
+        let first = registered(&state, ready);
+        assert_eq!(first.id, ProducerId::new(1));
+        assert_eq!(first.epoch, ProducerEpoch::FIRST);
+        assert!(first.topics.is_empty());
+
+        apply(&mut state, batch(1, 0, 2));
+        apply(&mut state, batch(1, 1, 3));
+        let ready = apply(&mut state, init());
+        let second = registered(&state, ready);
+        assert_eq!(second.epoch, ProducerEpoch::new(2));
+        // Only the topic it wrote to, and only its last batch there.
+        assert_eq!(
+            second.topics,
+            [TopicProgress {
+                topic: "fills".into(),
+                last_sequence: Sequence::new(1),
+                last_base_offset: Offset::new(2),
+                last_count: 3,
+            }]
+        );
     }
 
     #[tokio::test]

@@ -164,6 +164,13 @@ impl fl_proto::Log for Scripted {
         self.reject().await
     }
 
+    async fn init_producer(
+        &self,
+        _: Request<pb::InitProducerRequest>,
+    ) -> Result<Response<pb::InitProducerResponse>, Status> {
+        self.reject().await
+    }
+
     async fn fetch(
         &self,
         _: Request<pb::FetchRequest>,

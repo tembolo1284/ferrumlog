@@ -262,6 +262,11 @@ impl TopicState {
         self.topic(topic).map(|t| t.next_offset)
     }
 
+    /// The name of a topic.
+    pub fn topic_name(&self, topic: TopicId) -> Option<&TopicName> {
+        self.topic(topic).map(|topic| &topic.name)
+    }
+
     pub(crate) fn topic(&self, id: TopicId) -> Option<&Topic> {
         let slot = (id.get() as usize).checked_sub(1)?;
         self.topics.get(slot)
@@ -494,6 +499,22 @@ impl TopicState {
         through: LogIndex,
         mut observer: impl FnMut(&LogEntry, &Applied),
     ) -> Result<()> {
+        self.apply_through_with(log, through, |_, entry, applied| observer(entry, applied))
+    }
+
+    /// Does what [`TopicState::apply_through`] does, and also shows
+    /// `observer` the state as it is right after each entry, before the
+    /// next one is applied.
+    ///
+    /// What a registration reports about a producer has to be read at
+    /// that moment. Read any later, it could include batches written
+    /// after the registration.
+    pub fn apply_through_with(
+        &mut self,
+        log: &Log,
+        through: LogIndex,
+        mut observer: impl FnMut(&TopicState, &LogEntry, &Applied),
+    ) -> Result<()> {
         while self.applied < through {
             let wanted = through.entries_since(self.applied);
             let max_entries = usize::try_from(wanted)
@@ -508,7 +529,7 @@ impl TopicState {
             }
             for entry in &entries {
                 let applied = self.apply(entry)?;
-                observer(entry, &applied);
+                observer(self, entry, &applied);
             }
         }
         Ok(())

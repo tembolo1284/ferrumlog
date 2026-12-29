@@ -18,6 +18,11 @@ service Log {
   // Appends records to a topic. Returns once the records are committed,
   // meaning a majority of nodes have them on disk.
   rpc Produce(ProduceRequest) returns (ProduceResponse);
+  // Registers a producer under a name and gives it the id and epoch its
+  // writes must carry. Registering a name again raises the epoch, which
+  // shuts out any instance still using the previous one. Returns once
+  // the registration is committed.
+  rpc InitProducer(InitProducerRequest) returns (InitProducerResponse);
   // Reads one batch of committed records starting at an offset.
   rpc Fetch(FetchRequest) returns (FetchResponse);
   // Streams committed records from a starting point and keeps the stream
@@ -60,6 +65,33 @@ message ProduceResponse {
   uint64 base_offset = 1;
   // Number of records written.
   uint32 count = 2;
+}
+
+message InitProducerRequest {
+  // Follows the rules for topic names.
+  string name = 1;
+}
+
+// The last batch a producer wrote to one topic.
+message ProducerProgress {
+  string topic = 1;
+  // Sequence of that batch. The producer's next batch for the topic
+  // must carry the following one.
+  uint64 last_sequence = 2;
+  // Offset of the first record of that batch.
+  uint64 last_base_offset = 3;
+  // Number of records in that batch.
+  uint32 last_count = 4;
+}
+
+message InitProducerResponse {
+  uint32 producer_id = 1;
+  uint32 epoch = 2;
+  // One item per topic the producer has written to, as of this
+  // registration. Empty for a new producer. A producer that registers
+  // again reads here whether its last batch was written, and where to
+  // go on.
+  repeated ProducerProgress progress = 3;
 }
 
 // A record together with its position in the topic.

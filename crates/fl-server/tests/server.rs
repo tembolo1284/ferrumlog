@@ -361,6 +361,45 @@ async fn subscribe_can_start_at_an_offset_or_at_the_end() {
 }
 
 #[tokio::test]
+async fn a_producer_registers_over_grpc() {
+    async fn register(
+        client: &mut LogClient<Channel>,
+        name: &str,
+    ) -> Result<pb::InitProducerResponse, tonic::Status> {
+        let request = pb::InitProducerRequest { name: name.into() };
+        Ok(client.init_producer(request).await?.into_inner())
+    }
+
+    let dir = TempDir::new("init-producer");
+    {
+        let server = start(&dir).await;
+        let mut client = log_client(&server).await;
+
+        let first = register(&mut client, "planck-audit").await.unwrap();
+        assert_eq!((first.producer_id, first.epoch), (1, 1));
+        assert!(first.progress.is_empty());
+
+        // Registering again fences the first instance with a new epoch.
+        let again = register(&mut client, "planck-audit").await.unwrap();
+        assert_eq!((again.producer_id, again.epoch), (1, 2));
+
+        let other = register(&mut client, "pauli-fills").await.unwrap();
+        assert_eq!((other.producer_id, other.epoch), (2, 1));
+
+        let status = register(&mut client, "bad name").await.unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+        soon(server.stop()).await.unwrap();
+    }
+
+    // The registrations are in the log, so a restart keeps them.
+    let server = start(&dir).await;
+    let mut client = log_client(&server).await;
+    let back = register(&mut client, "planck-audit").await.unwrap();
+    assert_eq!((back.producer_id, back.epoch), (1, 3));
+    soon(server.stop()).await.unwrap();
+}
+
+#[tokio::test]
 async fn data_survives_a_restart() {
     let dir = TempDir::new("restart");
     {

@@ -804,3 +804,49 @@ fn the_standalone_broker_reports_rejections() {
     ));
     assert_eq!(fetch_values(&broker, "audit"), ["a"]);
 }
+
+#[test]
+fn the_observer_sees_the_state_as_of_each_entry() {
+    let dir = TempDir::new("producer-observer");
+    let entries = [
+        create(1, "audit"),
+        init(2, "planck"),
+        stamped(3, 1, stamp(1, 1, 0), 2),
+        init(4, "planck"),
+        stamped(5, 1, stamp(1, 2, 1), 1),
+        init(6, "planck"),
+    ];
+    let mut log = fl_storage::Log::open(dir.path(), LogConfig::default()).unwrap();
+    log.append(&entries).unwrap();
+
+    // One call applies all six. Each registration still reports the
+    // producer as it stood at that entry, not as it stands at the end.
+    let mut reports = Vec::new();
+    let mut state = TopicState::new();
+    state
+        .apply_through_with(&log, log.last_index(), |state, entry, applied| {
+            assert_eq!(state.applied(), entry.index());
+            if let Applied::ProducerReady { id, epoch } = *applied {
+                let info = state.producer(id).unwrap();
+                assert_eq!(info.epoch, epoch);
+                let last: Vec<u64> = info
+                    .topics
+                    .iter()
+                    .map(|topic| topic.last_sequence.get())
+                    .collect();
+                reports.push((epoch.get(), last));
+            }
+        })
+        .unwrap();
+    assert_eq!(reports, [(1, vec![]), (2, vec![0]), (3, vec![1])]);
+}
+
+#[test]
+fn a_topic_id_resolves_to_its_name() {
+    let state = ready();
+    let name = |id| state.topic_name(TopicId::new(id)).map(|name| name.as_str());
+    assert_eq!(name(1), Some("audit"));
+    assert_eq!(name(2), Some("fills"));
+    assert_eq!(name(0), None);
+    assert_eq!(name(3), None);
+}
