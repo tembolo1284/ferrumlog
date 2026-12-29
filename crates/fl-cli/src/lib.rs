@@ -14,9 +14,17 @@
 //! fl topics
 //! fl --endpoints n1:7001,n2:7001,n3:7001 status
 //! ```
+//!
+//! To write records once however often they are sent, register a producer
+//! and pass what it prints:
+//!
+//! ```text
+//! fl init-producer planck-audit
+//! fl produce audit "fill 1" --producer-id 1 --epoch 1 --sequence 0
+//! ```
 
 mod args;
 mod commands;
 
-pub use args::{Cli, Command, Start};
+pub use args::{Cli, Command, Stamp, Start};
 pub use commands::{run, CliError, Lines};

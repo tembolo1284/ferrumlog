@@ -68,10 +68,10 @@ async fn start_server(dir: &TempDir) -> Server {
         .unwrap()
 }
 
-/// An address nothing is listening on: connecting to it is refused.
+/// An address nothing is listening on: connecting to it is refused. It
+/// comes from `free_addr`, so no other test's node can end up on it.
 async fn dead_addr() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap()
+    free_addr()
 }
 
 /// A client config with short waits so failure tests finish quickly.

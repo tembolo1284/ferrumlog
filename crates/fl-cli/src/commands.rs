@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 
 use fl_client::{Batch, Client, FetchOptions, NodeStatus, StartAt};
-use fl_types::{Offset, Record, MAX_BATCH_RECORDS};
+use fl_types::{Offset, ProducerStamp, Record, Sequence, MAX_BATCH_RECORDS};
 
 use crate::args::{Command, Start};
 
@@ -29,7 +29,12 @@ pub async fn run(
             values,
             key,
             batch,
-        } => produce(client, &topic, values, key, batch, input, out).await,
+            stamp,
+        } => {
+            let stamp = stamp.first();
+            produce(client, &topic, values, key, batch, stamp, input, out).await
+        }
+        Command::InitProducer { name } => init_producer(client, &name, out).await,
         Command::Consume {
             topic,
             from,
@@ -71,12 +76,93 @@ async fn create_topic(client: &Client, name: &str, out: &mut dyn Write) -> Resul
     Ok(())
 }
 
+async fn init_producer(client: &Client, name: &str, out: &mut dyn Write) -> Result<(), CliError> {
+    let registration = client.init_producer(name).await?;
+    writeln!(
+        out,
+        "producer {name}: id {}, epoch {}",
+        registration.id.get(),
+        registration.epoch.get()
+    )?;
+    if registration.progress.is_empty() {
+        writeln!(out, "nothing written yet, every topic starts at sequence 0")?;
+        return Ok(());
+    }
+    let rows = registration
+        .progress
+        .iter()
+        .map(|last| {
+            vec![
+                last.topic.clone(),
+                registration.next_sequence(&last.topic).get().to_string(),
+                offsets(last.last_base_offset, last.last_count),
+            ]
+        })
+        .collect::<Vec<_>>();
+    table(out, &["TOPIC", "NEXT SEQUENCE", "LAST OFFSETS"], &rows)?;
+    Ok(())
+}
+
+/// The offsets of `count` records from `first`, as `3 to 5`.
+fn offsets(first: Offset, count: u32) -> String {
+    let last = first.advance(u64::from(count).saturating_sub(1));
+    format!("{} to {}", first.get(), last.get())
+}
+
+/// Sends one stamped request and prints what became of it.
+async fn produce_stamped(
+    client: &Client,
+    topic: &str,
+    stamp: ProducerStamp,
+    records: Vec<Record>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let sequence = stamp.sequence.get();
+    let produced = match client.produce_idempotent(topic, stamp, records).await {
+        Ok(produced) => produced,
+        // No node answered. The client has already sent it again as
+        // often as it is set to, so say how to carry on by hand.
+        Err(error @ fl_client::Error::Unavailable { .. }) => {
+            return Err(format!(
+                "sequence {sequence}: {error}. Whether this request was written is \
+                 not known. To find out, send its records again with --sequence \
+                 {sequence}."
+            )
+            .into());
+        }
+        Err(error) => return Err(format!("sequence {sequence}: {error}").into()),
+    };
+    let noun = if produced.count == 1 {
+        "record"
+    } else {
+        "records"
+    };
+    let count = produced.count;
+    let range = offsets(produced.base_offset, count);
+    if produced.duplicate {
+        let verb = if count == 1 { "was" } else { "were" };
+        writeln!(
+            out,
+            "sequence {sequence}: {count} {noun} {verb} already in {topic}, offsets {range}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "sequence {sequence}: wrote {count} {noun} to {topic}, offsets {range}"
+        )?;
+    }
+    Ok(())
+}
+
+// One argument per thing the command line can say about a produce.
+#[allow(clippy::too_many_arguments)]
 async fn produce(
     client: &Client,
     topic: &str,
     values: Vec<String>,
     key: Option<String>,
     batch: usize,
+    mut stamp: Option<ProducerStamp>,
     input: Lines<'_>,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
@@ -107,18 +193,34 @@ async fn produce(
             pending.push(record(value));
         }
         if pending.len() == batch || (finished && !pending.is_empty()) {
-            let produced = client.produce(topic, std::mem::take(&mut pending)).await?;
-            first.get_or_insert(produced.base_offset);
-            written += u64::from(produced.count);
+            let records = std::mem::take(&mut pending);
+            match &mut stamp {
+                None => {
+                    let produced = client.produce(topic, records).await?;
+                    first.get_or_insert(produced.base_offset);
+                    written += u64::from(produced.count);
+                }
+                // As a producer, each request is reported as it goes, so
+                // that a failure half way shows where to carry on.
+                Some(stamp) => {
+                    produce_stamped(client, topic, *stamp, records, out).await?;
+                    stamp.sequence = Sequence::new(stamp.sequence.get().saturating_add(1));
+                    first.get_or_insert(Offset::ZERO);
+                }
+            }
         }
         if finished {
             break;
         }
     }
 
-    match first {
-        None => Err("nothing to write: no records were given".into()),
-        Some(first) => {
+    match (first, stamp) {
+        (None, _) => Err("nothing to write: no records were given".into()),
+        (Some(_), Some(stamp)) => {
+            writeln!(out, "next sequence {}", stamp.sequence.get())?;
+            Ok(())
+        }
+        (Some(first), None) => {
             let noun = if written == 1 { "record" } else { "records" };
             let last = first.advance(written - 1);
             writeln!(

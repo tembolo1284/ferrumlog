@@ -1,6 +1,7 @@
 //! Command-line arguments.
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use fl_types::{ProducerEpoch, ProducerId, ProducerStamp, Sequence};
 
 /// The parsed command line.
 #[derive(Parser, Debug)]
@@ -59,6 +60,19 @@ pub enum Command {
         /// Most records sent in one request.
         #[arg(long, default_value_t = 100)]
         batch: usize,
+
+        /// Who the records are from, when they are written as a
+        /// registered producer.
+        #[command(flatten)]
+        stamp: Stamp,
+    },
+
+    /// Register a producer and print its id, its epoch, and the next
+    /// sequence for each topic it has written to. Registering a name
+    /// again shuts out whoever was using it before.
+    InitProducer {
+        /// Name of the producer.
+        name: String,
     },
 
     /// Read records from a topic, printing offset, key, and value.
@@ -81,6 +95,38 @@ pub enum Command {
 
     /// Show the status of every node.
     Status,
+}
+
+/// What `fl produce` needs to write as a registered producer. Either all
+/// three are given or none.
+#[derive(Args, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Stamp {
+    /// Write as this producer, so that sending the same records again
+    /// cannot write them twice. Takes the id that `fl init-producer`
+    /// printed, and needs --epoch and --sequence too.
+    #[arg(long, requires_all = ["epoch", "sequence"])]
+    pub producer_id: Option<u32>,
+
+    /// The producer's epoch, as `fl init-producer` printed it.
+    #[arg(long, requires = "producer_id")]
+    pub epoch: Option<u32>,
+
+    /// Sequence of the first request. Each further request takes the
+    /// next one.
+    #[arg(long, requires = "producer_id")]
+    pub sequence: Option<u64>,
+}
+
+impl Stamp {
+    /// The stamp for the first request, if the command writes as a
+    /// producer.
+    pub fn first(&self) -> Option<ProducerStamp> {
+        Some(ProducerStamp {
+            producer: ProducerId::new(self.producer_id?),
+            epoch: ProducerEpoch::new(self.epoch?),
+            sequence: Sequence::new(self.sequence?),
+        })
+    }
 }
 
 /// Where `fl consume` starts reading.
@@ -142,6 +188,7 @@ mod tests {
                 values: vec!["a".into(), "b c".into()],
                 key: Some("UST10Y".into()),
                 batch: 5,
+                stamp: Stamp::default(),
             }
         );
 
@@ -153,8 +200,44 @@ mod tests {
                 values: vec![],
                 key: None,
                 batch: 100,
+                stamp: Stamp::default(),
             }
         );
+    }
+
+    #[test]
+    fn producer_arguments() {
+        let cli = parse(&["init-producer", "planck"]);
+        assert_eq!(
+            cli.command,
+            Command::InitProducer {
+                name: "planck".into()
+            }
+        );
+
+        let cli = parse(&[
+            "produce",
+            "audit",
+            "a",
+            "--producer-id",
+            "7",
+            "--epoch",
+            "2",
+            "--sequence",
+            "40",
+        ]);
+        let Command::Produce { stamp, .. } = cli.command else {
+            panic!("expected produce");
+        };
+        assert_eq!(
+            stamp.first(),
+            Some(ProducerStamp {
+                producer: ProducerId::new(7),
+                epoch: ProducerEpoch::new(2),
+                sequence: Sequence::new(40),
+            })
+        );
+        assert_eq!(Stamp::default().first(), None);
     }
 
     #[test]
@@ -199,6 +282,21 @@ mod tests {
             vec!["fl", "consume", "quotes", "--from", "yesterday"],
             vec!["fl", "consume", "quotes", "--from", "-3"],
             vec!["fl", "create-topic"],
+            vec!["fl", "init-producer"],
+            // A stamp is all three or nothing.
+            vec!["fl", "produce", "audit", "a", "--producer-id", "7"],
+            vec!["fl", "produce", "audit", "a", "--epoch", "2"],
+            vec!["fl", "produce", "audit", "a", "--sequence", "0"],
+            vec![
+                "fl",
+                "produce",
+                "audit",
+                "a",
+                "--producer-id",
+                "7",
+                "--sequence",
+                "0",
+            ],
             vec!["fl", "frobnicate"],
         ] {
             assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");

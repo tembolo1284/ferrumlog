@@ -52,6 +52,18 @@ async fn start_server(dir: &TempDir) -> Server {
     Server::start(config).await.unwrap()
 }
 
+/// An address nothing is listening on: connecting to it is refused.
+///
+/// A port the system picks on its own will not do. Once it is let go,
+/// another test's node can be given it. This one comes from below the
+/// range the system picks from.
+fn dead_addr() -> String {
+    (19_000..20_000)
+        .map(|port| format!("127.0.0.1:{port}"))
+        .find(|addr| std::net::TcpListener::bind(addr).is_ok())
+        .expect("no free loopback port")
+}
+
 /// Fails the test instead of hanging if something never completes.
 async fn soon<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(20), future)
@@ -168,6 +180,137 @@ async fn produce_reads_lines_from_standard_input() {
     assert_eq!(printed, "wrote 1 record to quotes, offsets 7 to 7\n");
 
     soon(server.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_producer_writes_its_records_once() {
+    let dir = TempDir::new("producer");
+    let server = start_server(&dir).await;
+    let node = server.grpc_addr().to_string();
+    ok(&node, &["create-topic", "audit"]).await;
+
+    assert_eq!(
+        ok(&node, &["init-producer", "planck"]).await,
+        "producer planck: id 1, epoch 1\n\
+         nothing written yet, every topic starts at sequence 0\n"
+    );
+
+    // `fl produce audit <values> --producer-id 1 --epoch <epoch>
+    // --sequence <sequence>`, with `stdin` as its input.
+    let produce = |values: &[&str], epoch: &str, sequence: &str, stdin: &str| {
+        let mut args = vec!["produce", "audit"];
+        args.extend_from_slice(values);
+        args.extend_from_slice(&["--producer-id", "1", "--epoch", epoch]);
+        args.extend_from_slice(&["--sequence", sequence, "--batch", "2"]);
+        let args: Vec<String> = args.into_iter().map(String::from).collect();
+        let (node, stdin) = (node.clone(), stdin.to_owned());
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            fl(&node, &args, &stdin).await
+        }
+    };
+
+    let (printed, error) = produce(&["a", "b"], "1", "0", "").await;
+    assert_eq!(error, None);
+    assert_eq!(
+        printed,
+        "sequence 0: wrote 2 records to audit, offsets 0 to 1\n\
+         next sequence 1\n"
+    );
+    // The same command again writes nothing and says where they are.
+    let (printed, error) = produce(&["a", "b"], "1", "0", "").await;
+    assert_eq!(error, None);
+    assert_eq!(
+        printed,
+        "sequence 0: 2 records were already in audit, offsets 0 to 1\n\
+         next sequence 1\n"
+    );
+    assert_eq!(server.metrics().produce_duplicates.get(), 1);
+
+    // Five lines of input, two per request: three requests, each with
+    // the next sequence.
+    let (printed, error) = produce(&[], "1", "1", "c\nd\ne\nf\ng\n").await;
+    assert_eq!(error, None);
+    assert_eq!(
+        printed,
+        "sequence 1: wrote 2 records to audit, offsets 2 to 3\n\
+         sequence 2: wrote 2 records to audit, offsets 4 to 5\n\
+         sequence 3: wrote 1 record to audit, offsets 6 to 6\n\
+         next sequence 4\n"
+    );
+    let (printed, error) = produce(&[], "1", "3", "g\n").await;
+    assert_eq!(error, None);
+    assert_eq!(
+        printed,
+        "sequence 3: 1 record was already in audit, offsets 6 to 6\n\
+         next sequence 4\n"
+    );
+
+    // A refusal names the request and stops there.
+    let (printed, error) = produce(&["x"], "1", "9", "").await;
+    assert_eq!(printed, "");
+    let error = error.expect("a skipped sequence is refused");
+    assert!(error.starts_with("sequence 9: "), "{error}");
+    assert!(error.contains("out of sequence"), "{error}");
+    let (_, error) = produce(&["a", "b"], "1", "0", "").await;
+    let error = error.expect("an older request is refused");
+    assert!(error.contains("already committed"), "{error}");
+    let (_, error) = produce(&[], "1", "4", "\n\n").await;
+    assert_eq!(
+        error.as_deref(),
+        Some("nothing to write: no records were given")
+    );
+
+    // Registering again shows how far the producer got, and shuts out
+    // whoever still uses the old epoch.
+    assert_eq!(
+        ok(&node, &["init-producer", "planck"]).await,
+        "producer planck: id 1, epoch 2\n\
+         TOPIC  NEXT SEQUENCE  LAST OFFSETS\n\
+         audit  4              6 to 6\n"
+    );
+    let (printed, error) = produce(&["h"], "1", "4", "").await;
+    assert_eq!(printed, "");
+    let error = error.expect("the old epoch is refused");
+    assert!(error.contains("registered again"), "{error}");
+    let (printed, error) = produce(&["h"], "2", "4", "").await;
+    assert_eq!(error, None);
+    assert_eq!(
+        printed,
+        "sequence 4: wrote 1 record to audit, offsets 7 to 7\n\
+         next sequence 5\n"
+    );
+
+    let consumed = ok(&node, &["consume", "audit"]).await;
+    let values: Vec<&str> = consumed
+        .lines()
+        .map(|line| line.rsplit('\t').next().unwrap())
+        .collect();
+    assert_eq!(values, ["a", "b", "c", "d", "e", "f", "g", "h"]);
+
+    soon(server.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_producer_is_told_when_the_outcome_is_unknown() {
+    // Nothing listens here, so no node ever answers.
+    let dead = dead_addr();
+    let args = [
+        "produce",
+        "audit",
+        "a",
+        "--producer-id",
+        "1",
+        "--epoch",
+        "1",
+        "--sequence",
+        "7",
+    ];
+    let (printed, error) = fl(&dead, &args, "").await;
+    assert_eq!(printed, "");
+    let error = error.expect("no node answered");
+    assert!(error.starts_with("sequence 7: "), "{error}");
+    assert!(error.contains("again with --sequence 7"), "{error}");
 }
 
 #[tokio::test]
