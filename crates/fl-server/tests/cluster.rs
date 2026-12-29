@@ -75,11 +75,33 @@ fn free_addr() -> SocketAddr {
     panic!("no free loopback port");
 }
 
+/// True if a status says nothing about what became of a write: the node
+/// does not lead, or it could not see the write through.
+fn no_answer(status: &tonic::Status) -> bool {
+    redirect::is_not_leader(status) || status.code() == Code::Unavailable
+}
+
 fn record(value: &str) -> pb::Record {
     pb::Record {
         key: None,
         value: value.as_bytes().to_vec(),
         timestamp_ms: 0,
+    }
+}
+
+/// A batch that carries a producer's stamp.
+fn stamped(
+    producer: &pb::InitProducerResponse,
+    topic: &str,
+    sequence: u64,
+    values: &[&str],
+) -> pb::ProduceIdempotentRequest {
+    pb::ProduceIdempotentRequest {
+        topic: topic.into(),
+        records: values.iter().map(|value| record(value)).collect(),
+        producer_id: producer.producer_id,
+        epoch: producer.epoch,
+        sequence,
     }
 }
 
@@ -237,6 +259,46 @@ impl Cluster {
                     Ok(response) => return response.into_inner(),
                     Err(status) if redirect::is_not_leader(&status) => {}
                     Err(status) => panic!("produce failed: {status}"),
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+    }
+
+    /// Registers a producer through whichever node currently leads.
+    async fn register(&self, name: &str) -> pb::InitProducerResponse {
+        soon(async {
+            loop {
+                let leader = self.leader().await;
+                let request = pb::InitProducerRequest { name: name.into() };
+                match self.log(leader).await.init_producer(request).await {
+                    Ok(response) => return response.into_inner(),
+                    Err(status) if no_answer(&status) => {}
+                    Err(status) => panic!("registering failed: {status}"),
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+    }
+
+    /// Sends a stamped batch the way a producer has to. No answer means
+    /// the outcome is unknown, so the same batch goes out again, to
+    /// whichever node leads by then, until a node answers. A refusal is
+    /// an answer too, and is final.
+    async fn send(
+        &self,
+        batch: &pb::ProduceIdempotentRequest,
+    ) -> Result<pb::ProduceIdempotentResponse, tonic::Status> {
+        soon(async {
+            loop {
+                let leader = self.leader().await;
+                let mut client = self.log(leader).await;
+                match client.produce_idempotent(batch.clone()).await {
+                    Ok(response) => return Ok(response.into_inner()),
+                    Err(status) if no_answer(&status) => {}
+                    Err(status) => return Err(status),
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
@@ -445,6 +507,170 @@ async fn a_whole_cluster_restart_keeps_the_data() {
             ["a", "b", "c", "d", "e"]
         );
         assert_eq!(cluster.values(node, "trades").await, ["t1", "t2"]);
+    }
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_sent_again_after_a_leader_change_is_written_once() {
+    use fl_proto::producer_error::{self, ProducerError};
+    use fl_types::ProducerEpoch;
+
+    let mut cluster = Cluster::start("idempotent-failover", 3).await;
+    cluster.create("audit").await;
+    let planck = cluster.register("planck").await;
+    let first_leader = cluster.leader().await;
+
+    // A follower takes no stamped write. It points at the leader, as it
+    // does for any other write.
+    let batch = stamped(&planck, "audit", 0, &["a", "b"]);
+    let follower = (first_leader + 1) % 3;
+    let mut client = cluster.log(follower).await;
+    let status = client.produce_idempotent(batch.clone()).await.unwrap_err();
+    assert!(redirect::is_not_leader(&status));
+    assert_eq!(producer_error::from_status(&status), None);
+
+    let written = cluster.send(&batch).await.unwrap();
+    assert_eq!(
+        (written.base_offset, written.count, written.duplicate),
+        (0, 2, false)
+    );
+
+    // Say that answer never reached the producer, and the leader is gone
+    // by the time it tries again. The new leader has the batch in its
+    // log and knows it for a repeat.
+    cluster.stop_node(first_leader).await;
+    let again = cluster.send(&batch).await.unwrap();
+    assert_eq!(
+        (again.base_offset, again.count, again.duplicate),
+        (0, 2, true)
+    );
+
+    // Next, a batch that is on its way when the leader goes down. The
+    // old leader comes back first, so that two nodes are left after.
+    cluster.start_node(first_leader).await;
+    cluster.caught_up(first_leader).await;
+    let second_leader = cluster.leader().await;
+    let next = stamped(&planck, "audit", 1, &["c"]);
+    let mut client = cluster.log(second_leader).await;
+    let in_flight = client.produce_idempotent(next.clone());
+    let (answer, ()) = tokio::join!(in_flight, cluster.stop_node(second_leader));
+
+    // Unless it was answered, the producer cannot tell whether the
+    // batch got in. It sends the same batch until some node says.
+    let settled = cluster.send(&next).await.unwrap();
+    assert_eq!((settled.base_offset, settled.count), (2, 1));
+    if let Ok(answer) = answer {
+        // It was answered, so what settled it was a repeat.
+        let answer = answer.into_inner();
+        assert_eq!((answer.base_offset, answer.count), (2, 1));
+        assert!(settled.duplicate);
+    }
+
+    // A new instance takes over. Registering tells it how far the old
+    // one got, and shuts the old one out.
+    let newer = cluster.register("planck").await;
+    assert_eq!(newer.producer_id, planck.producer_id);
+    assert_eq!(newer.epoch, planck.epoch + 1);
+    assert_eq!(
+        newer.progress,
+        [pb::ProducerProgress {
+            topic: "audit".into(),
+            last_sequence: 1,
+            last_base_offset: 2,
+            last_count: 1,
+        }]
+    );
+    let late = stamped(&planck, "audit", 2, &["late"]);
+    let fenced = cluster.send(&late).await.unwrap_err();
+    assert_eq!(
+        producer_error::from_status(&fenced),
+        Some(ProducerError::Fenced {
+            current: ProducerEpoch::new(newer.epoch)
+        })
+    );
+    let onward = cluster.send(&stamped(&newer, "audit", 2, &["d"])).await;
+    let onward = onward.unwrap();
+    assert_eq!((onward.base_offset, onward.duplicate), (3, false));
+
+    // Every node ends up with each record once, in order.
+    cluster.start_node(second_leader).await;
+    for node in 0..3 {
+        cluster.caught_up(node).await;
+        assert_eq!(cluster.values(node, "audit").await, ["a", "b", "c", "d"]);
+    }
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_sent_again_after_a_full_restart_is_written_once() {
+    use fl_proto::producer_error::{self, ProducerError};
+    use fl_types::Sequence;
+
+    let mut cluster = Cluster::start("idempotent-restart", 3).await;
+    cluster.create("audit").await;
+    cluster.create("fills").await;
+    let planck = cluster.register("planck").await;
+
+    let audit_0 = stamped(&planck, "audit", 0, &["a"]);
+    let audit_1 = stamped(&planck, "audit", 1, &["b", "c"]);
+    let fills_0 = stamped(&planck, "fills", 0, &["f"]);
+    for batch in [&audit_0, &audit_1, &fills_0] {
+        assert!(!cluster.send(batch).await.unwrap().duplicate);
+    }
+
+    cluster.stop_all().await;
+    for node in 0..3 {
+        cluster.start_node(node).await;
+    }
+
+    // No node remembers anything it did not write down. Each rebuilds
+    // what the producer wrote from its log, so the last batch of each
+    // topic is still known for a repeat and keeps its offsets.
+    let again = cluster.send(&audit_1).await.unwrap();
+    assert_eq!(
+        (again.base_offset, again.count, again.duplicate),
+        (1, 2, true)
+    );
+    let again = cluster.send(&fills_0).await.unwrap();
+    assert_eq!(
+        (again.base_offset, again.count, again.duplicate),
+        (0, 1, true)
+    );
+    // An older batch is refused, not written a second time.
+    let old = cluster.send(&audit_0).await.unwrap_err();
+    assert_eq!(
+        producer_error::from_status(&old),
+        Some(ProducerError::SequenceCommitted {
+            last: Sequence::new(1)
+        })
+    );
+    // The same instance carries on with its id and epoch.
+    let onward = cluster.send(&stamped(&planck, "audit", 2, &["d"])).await;
+    let onward = onward.unwrap();
+    assert_eq!((onward.base_offset, onward.duplicate), (3, false));
+
+    // A producer that restarted as well registers again and is told
+    // where each topic stands.
+    let newer = cluster.register("planck").await;
+    assert_eq!(newer.producer_id, planck.producer_id);
+    assert_eq!(newer.epoch, planck.epoch + 1);
+    let progress =
+        |topic: &str, last_sequence, last_base_offset, last_count| pb::ProducerProgress {
+            topic: topic.into(),
+            last_sequence,
+            last_base_offset,
+            last_count,
+        };
+    assert_eq!(
+        newer.progress,
+        [progress("audit", 2, 3, 1), progress("fills", 0, 0, 1)]
+    );
+
+    for node in 0..3 {
+        cluster.caught_up(node).await;
+        assert_eq!(cluster.values(node, "audit").await, ["a", "b", "c", "d"]);
+        assert_eq!(cluster.values(node, "fills").await, ["f"]);
     }
     cluster.stop_all().await;
 }
