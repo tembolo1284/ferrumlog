@@ -4,6 +4,7 @@ use std::fmt;
 
 use fl_proto::pb;
 use fl_types::{LogId, LogIndex, NodeId, Offset, Record, Term, TopicId};
+use fl_types::{ProducerEpoch, ProducerId, ProducerStamp, Sequence};
 
 use crate::error::{Error, Result};
 
@@ -35,6 +36,93 @@ pub struct Produced {
     pub base_offset: Offset,
     /// Number of records written.
     pub count: u32,
+}
+
+/// The result of [`Client::init_producer`](crate::Client::init_producer):
+/// who the producer is now, and how far it had written when it
+/// registered.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Registration {
+    /// The producer's id. A name keeps its id for good.
+    pub id: ProducerId,
+    /// The producer's epoch. Every registration raises it, and the
+    /// cluster only takes writes that carry the latest one.
+    pub epoch: ProducerEpoch,
+    /// The last batch the producer wrote to each topic it has written to.
+    pub progress: Vec<TopicProgress>,
+}
+
+impl Registration {
+    /// The stamp for this producer's batch with the given sequence.
+    pub fn stamp(&self, sequence: Sequence) -> ProducerStamp {
+        ProducerStamp {
+            producer: self.id,
+            epoch: self.epoch,
+            sequence,
+        }
+    }
+
+    /// The last batch the producer wrote to `topic`, if it wrote any.
+    pub fn last(&self, topic: &str) -> Option<&TopicProgress> {
+        self.progress.iter().find(|last| last.topic == topic)
+    }
+
+    /// The sequence the producer's next batch for `topic` must carry.
+    pub fn next_sequence(&self, topic: &str) -> Sequence {
+        match self.last(topic) {
+            Some(last) => Sequence::new(last.last_sequence.get().saturating_add(1)),
+            None => Sequence::ZERO,
+        }
+    }
+}
+
+impl From<pb::InitProducerResponse> for Registration {
+    fn from(reply: pb::InitProducerResponse) -> Self {
+        let progress = reply
+            .progress
+            .into_iter()
+            .map(|last| TopicProgress {
+                topic: last.topic,
+                last_sequence: Sequence::new(last.last_sequence),
+                last_base_offset: Offset::new(last.last_base_offset),
+                last_count: last.last_count,
+            })
+            .collect();
+        Registration {
+            id: ProducerId::new(reply.producer_id),
+            epoch: ProducerEpoch::new(reply.epoch),
+            progress,
+        }
+    }
+}
+
+/// The last batch a producer wrote to one topic.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TopicProgress {
+    /// The topic's name.
+    pub topic: String,
+    /// Sequence of that batch.
+    pub last_sequence: Sequence,
+    /// Offset of the first record of that batch.
+    pub last_base_offset: Offset,
+    /// Number of records in that batch.
+    pub last_count: u32,
+}
+
+/// The result of
+/// [`Client::produce_idempotent`](crate::Client::produce_idempotent).
+///
+/// The batch is in the topic once, at these offsets, whichever call put
+/// it there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProducedOnce {
+    /// Offset given to the first record.
+    pub base_offset: Offset,
+    /// Number of records in the batch.
+    pub count: u32,
+    /// True if the batch was already in the topic and this call wrote
+    /// nothing.
+    pub duplicate: bool,
 }
 
 /// A record together with its position in the topic.

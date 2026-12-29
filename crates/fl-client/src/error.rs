@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use fl_proto::producer_error::{self, ProducerError};
 use tonic::{Code, Status};
 
 /// Result alias for this crate's [`Error`].
@@ -51,6 +52,17 @@ impl Error {
     /// The gRPC status code behind the error, if there is one.
     pub fn code(&self) -> Option<Code> {
         self.status().map(Status::code)
+    }
+
+    /// Why the cluster refused a producer, if that is what happened.
+    ///
+    /// `None` for every other error, including a rejection that is about
+    /// something else, such as a topic that does not exist.
+    pub fn producer_error(&self) -> Option<ProducerError> {
+        match self {
+            Error::Rejected(status) => producer_error::from_status(status),
+            _ => None,
+        }
     }
 }
 
@@ -153,6 +165,26 @@ mod tests {
         ] {
             assert!(is_transient(code), "{code:?}");
         }
+    }
+
+    #[test]
+    fn a_refused_producer_can_be_told_from_other_errors() {
+        let sequence = fl_types::Sequence::new(5);
+        let skipped = ProducerError::OutOfSequence { expected: sequence };
+        let refused = Error::Rejected(producer_error::status(skipped, "skipped"));
+        assert_eq!(refused.producer_error(), Some(skipped));
+        assert_eq!(refused.code(), Some(Code::OutOfRange));
+
+        let missing = Error::Rejected(Status::not_found("no such topic"));
+        assert_eq!(missing.producer_error(), None);
+        // Only a rejection is a refusal. The same status under another
+        // error is not one.
+        let unknown = Error::Unavailable {
+            attempts: 1,
+            status: producer_error::status(skipped, "skipped"),
+        };
+        assert_eq!(unknown.producer_error(), None);
+        assert_eq!(Error::NoEndpoints.producer_error(), None);
     }
 
     #[test]

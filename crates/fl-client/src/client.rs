@@ -7,7 +7,7 @@ use std::time::Duration;
 use fl_proto::pb;
 use fl_proto::redirect;
 use fl_proto::{AdminClient, LogClient};
-use fl_types::{Offset, Record, TopicId};
+use fl_types::{Offset, ProducerStamp, Record, TopicId};
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Status, Streaming};
 
@@ -15,7 +15,8 @@ use crate::config::{normalize, ClientConfig};
 use crate::error::{is_transient, never_sent, Error, Result};
 use crate::subscribe::Subscription;
 use crate::types::{
-    batch, Batch, FetchOptions, NodeStatus, Produced, StartAt, TopicCreated, TopicInfo,
+    batch, Batch, FetchOptions, NodeStatus, Produced, ProducedOnce, Registration, StartAt,
+    TopicCreated, TopicInfo,
 };
 
 /// How often an idle connection is pinged. Keeps long-lived subscriptions
@@ -152,6 +153,67 @@ impl Client {
         Ok(Produced {
             base_offset: Offset::new(reply.base_offset),
             count: reply.count,
+        })
+    }
+
+    /// Registers a producer under `name` and returns the id and epoch its
+    /// writes must carry, along with how far it has written.
+    ///
+    /// Registering a name again raises its epoch. From then on the
+    /// cluster refuses writes that carry an older one, so a producer
+    /// that registers shuts out every earlier instance with its name.
+    pub async fn init_producer(&self, name: &str) -> Result<Registration> {
+        let request = pb::InitProducerRequest { name: name.into() };
+        let reply = self
+            .call(Repeat::Safe, |channel| {
+                let request = request.clone();
+                async move { LogClient::new(channel).init_producer(request).await }
+            })
+            .await?
+            .into_inner();
+        Ok(reply.into())
+    }
+
+    /// Appends a batch that carries a producer's stamp. Returns once it
+    /// is committed.
+    ///
+    /// The cluster writes a stamped batch once, however often it is
+    /// sent. So unlike [`Client::produce`], this is sent again when its
+    /// outcome is unknown, whatever
+    /// [`retry_writes`](crate::ClientConfig::retry_writes) says.
+    ///
+    /// If it still fails with [`Error::Unavailable`], the batch may or
+    /// may not be in the topic. Call again with the same stamp and the
+    /// same records to find out. A sequence stands for one batch: do not
+    /// reuse it for other records, and do not move on to the next one
+    /// until this one is answered.
+    ///
+    /// A refusal comes back as [`Error::Rejected`], and
+    /// [`Error::producer_error`] says which one it is.
+    pub async fn produce_idempotent(
+        &self,
+        topic: &str,
+        stamp: ProducerStamp,
+        records: Vec<Record>,
+    ) -> Result<ProducedOnce> {
+        let request = pb::ProduceIdempotentRequest {
+            topic: topic.into(),
+            records: records.into_iter().map(Into::into).collect(),
+            producer_id: stamp.producer.get(),
+            epoch: stamp.epoch.get(),
+            sequence: stamp.sequence.get(),
+        };
+        let reply = self
+            .call(Repeat::Safe, |channel| {
+                let request = request.clone();
+                async move { LogClient::new(channel).produce_idempotent(request).await }
+            })
+            .await?
+            .into_inner();
+        Ok(ProducedOnce {
+            base_offset: Offset::new(reply.base_offset),
+            count: reply.count,
+            duplicate: reply.duplicate,
         })
     }
 

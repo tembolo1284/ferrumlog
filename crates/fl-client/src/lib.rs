@@ -28,6 +28,18 @@
 //! A redirect is different. A node that answers "not the leader" did not
 //! write anything, so following a redirect is always safe.
 //!
+//! # Writing once
+//!
+//! A producer that registers with [`Client::init_producer`] gets an id
+//! and an epoch. A batch sent with [`Client::produce_idempotent`] carries
+//! them and a sequence, and the cluster writes such a batch once however
+//! often it arrives. The client therefore sends it again when its outcome
+//! is unknown, and a record cannot appear twice.
+//!
+//! The cluster refuses a batch that breaks the rules, for example one
+//! that skips a sequence or comes from an instance that has since been
+//! replaced. [`Error::producer_error`] tells these refusals apart.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -55,8 +67,9 @@ mod types;
 pub use client::Client;
 pub use config::ClientConfig;
 pub use error::{Error, Result};
+pub use fl_proto::ProducerError;
 pub use subscribe::Subscription;
 pub use types::{
-    Batch, ConsumedRecord, FetchOptions, NodeStatus, Peer, Produced, Role, StartAt, TopicCreated,
-    TopicInfo,
+    Batch, ConsumedRecord, FetchOptions, NodeStatus, Peer, Produced, ProducedOnce, Registration,
+    Role, StartAt, TopicCreated, TopicInfo, TopicProgress,
 };

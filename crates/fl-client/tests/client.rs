@@ -403,6 +403,173 @@ async fn a_refused_connection_is_safe_to_retry_even_for_a_write() {
 }
 
 #[tokio::test]
+async fn a_stamped_batch_is_written_once() {
+    use fl_client::ProducerError;
+    use fl_types::{ProducerEpoch, ProducerId, Sequence};
+
+    let dir = TempDir::new("stamped");
+    let server = start_server(&dir).await;
+    let client = Client::new(fast([server.grpc_addr().to_string()])).unwrap();
+    client.create_topic("audit").await.unwrap();
+
+    let planck = client.init_producer("planck").await.unwrap();
+    assert_eq!(planck.id, ProducerId::new(1));
+    assert_eq!(planck.epoch, ProducerEpoch::FIRST);
+    assert!(planck.progress.is_empty());
+    assert_eq!(planck.next_sequence("audit"), Sequence::ZERO);
+
+    let first = planck.stamp(Sequence::ZERO);
+    let written = client
+        .produce_idempotent("audit", first, records(&["a", "b"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        (written.base_offset, written.count, written.duplicate),
+        (Offset::ZERO, 2, false)
+    );
+    // The same batch again gets the same offsets and writes nothing.
+    let again = client
+        .produce_idempotent("audit", first, records(&["a", "b"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        (again.base_offset, again.count, again.duplicate),
+        (Offset::ZERO, 2, true)
+    );
+    let second = planck.stamp(Sequence::new(1));
+    let written = client
+        .produce_idempotent("audit", second, records(&["c"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        (written.base_offset, written.duplicate),
+        (Offset::new(2), false)
+    );
+
+    // A refusal is a rejection, and it says which refusal it is.
+    let skipped = planck.stamp(Sequence::new(5));
+    let error = client
+        .produce_idempotent("audit", skipped, records(&["x"]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Rejected(_)), "{error:?}");
+    assert_eq!(error.code(), Some(Code::OutOfRange));
+    let expected = Sequence::new(2);
+    assert_eq!(
+        error.producer_error(),
+        Some(ProducerError::OutOfSequence { expected })
+    );
+    let error = client
+        .produce_idempotent("audit", second, records(&["other"]))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.producer_error(),
+        Some(ProducerError::SequenceConflict)
+    );
+    // A missing topic is a rejection too, but not of the producer.
+    let error = client
+        .produce_idempotent("nope", first, records(&["a"]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(Code::NotFound));
+    assert_eq!(error.producer_error(), None);
+
+    // Registering again tells the new instance where the old one got
+    // to, and shuts the old one out.
+    let newer = client.init_producer("planck").await.unwrap();
+    assert_eq!(newer.id, planck.id);
+    assert_eq!(newer.epoch, ProducerEpoch::new(2));
+    let last = newer.last("audit").expect("it wrote to the topic");
+    assert_eq!(
+        (last.last_sequence, last.last_base_offset, last.last_count),
+        (Sequence::new(1), Offset::new(2), 1)
+    );
+    assert_eq!(newer.next_sequence("audit"), Sequence::new(2));
+    assert_eq!(newer.next_sequence("fills"), Sequence::ZERO);
+    let late = planck.stamp(Sequence::new(2));
+    let error = client
+        .produce_idempotent("audit", late, records(&["late"]))
+        .await
+        .unwrap_err();
+    let current = newer.epoch;
+    assert_eq!(
+        error.producer_error(),
+        Some(ProducerError::Fenced { current })
+    );
+    let next = newer.stamp(newer.next_sequence("audit"));
+    let written = client
+        .produce_idempotent("audit", next, records(&["d"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        (written.base_offset, written.duplicate),
+        (Offset::new(3), false)
+    );
+
+    let batch = client
+        .fetch("audit", Offset::ZERO, FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(summary(&batch.records), ["0=a", "1=b", "2=c", "3=d"]);
+    soon(server.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stamped_batch_is_sent_again_when_its_outcome_is_unknown() {
+    use fl_types::Sequence;
+
+    let dir = TempDir::new("stamped-unknown");
+    let server = start_server(&dir).await;
+    let live = server.grpc_addr().to_string();
+    let (silent, calls) = start_scripted(None, Duration::from_secs(30)).await;
+
+    let setup = Client::new(fast([live.clone()])).unwrap();
+    setup.create_topic("audit").await.unwrap();
+    let planck = setup.init_producer("planck").await.unwrap();
+    let stamp = planck.stamp(Sequence::ZERO);
+
+    // The first node takes the request and says nothing, so the client
+    // cannot know whether the batch was written. For a stamped batch
+    // that does not matter. It goes out again, to the next node.
+    let mut config = fast([silent.to_string(), live]);
+    config.request_timeout = Duration::from_millis(200);
+    let client = Client::new(config).unwrap();
+    let written = soon(client.produce_idempotent("audit", stamp, records(&["a"])))
+        .await
+        .unwrap();
+    assert_eq!(
+        (written.base_offset, written.duplicate),
+        (Offset::ZERO, false)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // With no node that answers it uses every retry, where a plain
+    // write stops after one. What is left is an unknown outcome.
+    let mut config = fast([silent.to_string()]);
+    config.request_timeout = Duration::from_millis(150);
+    let alone = Client::new(config).unwrap();
+    let error = soon(alone.produce_idempotent("audit", stamp, records(&["a"])))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Unavailable { attempts: 4, .. }),
+        "{error:?}"
+    );
+    assert_eq!(error.producer_error(), None);
+
+    // The same batch through a node that answers settles it.
+    let settled = soon(client.produce_idempotent("audit", stamp, records(&["a"])))
+        .await
+        .unwrap();
+    assert_eq!(
+        (settled.base_offset, settled.duplicate),
+        (Offset::ZERO, true)
+    );
+    soon(server.stop()).await.unwrap();
+}
+
+#[tokio::test]
 async fn connect_reports_an_unreachable_cluster() {
     let dead = dead_addr().await.to_string();
     let result = soon(Client::connect(fast([dead]))).await;
