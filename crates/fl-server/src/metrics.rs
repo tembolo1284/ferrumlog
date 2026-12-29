@@ -113,6 +113,9 @@ pub struct Metrics {
     pub records_produced: Counter,
     /// Key and value bytes committed by produce calls.
     pub bytes_produced: Counter,
+    /// Produce calls that repeated a batch already in the topic and
+    /// wrote nothing.
+    pub produce_duplicates: Counter,
     /// Time from a produce call arriving to its reply, in seconds.
     pub produce_seconds: Histogram,
 
@@ -154,6 +157,7 @@ impl Default for Metrics {
             produce_err: Counter::default(),
             records_produced: Counter::default(),
             bytes_produced: Counter::default(),
+            produce_duplicates: Counter::default(),
             produce_seconds: Histogram::new(SECONDS),
             fetches: Counter::default(),
             records_fetched: Counter::default(),
@@ -205,6 +209,12 @@ impl Metrics {
             "ferrumlog_bytes_produced_total",
             "Key and value bytes committed by produce calls.",
             &self.bytes_produced,
+        );
+        counter(
+            &mut out,
+            "ferrumlog_produce_duplicates_total",
+            "Produce calls that repeated a batch and wrote nothing.",
+            &self.produce_duplicates,
         );
         histogram(
             &mut out,

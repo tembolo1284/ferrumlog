@@ -50,14 +50,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use fl_broker::{Applied, CreateTopic, FetchLimits, Fetched, Produced, Rejection, TopicInfo};
-use fl_broker::{Error, TopicState};
+use fl_broker::{Error, IdempotentProduce, TopicState};
 use fl_net::{PeerMap, ReplySink, RequestSink, SharedLog, Transport, TransportOptions};
 use fl_proto::producer_error::{self, ProducerError};
 use fl_proto::redirect::{self, LeaderHint};
 use fl_raft::{Node, ProposeError, Ready, Role};
 use fl_storage::{HardStateStore, Log, LogConfig, SyncPolicy};
 use fl_types::{Command, LogId, LogIndex, NodeId, Offset, Record, Term, Timestamp, TopicId};
-use fl_types::{ProducerEpoch, ProducerId, Sequence};
+use fl_types::{ProducerEpoch, ProducerId, ProducerStamp, Sequence};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
@@ -84,15 +84,33 @@ const MAX_BYTES_PER_MESSAGE: usize = 1 << 20;
 
 /// A write to be committed.
 pub(crate) enum WriteOp {
-    CreateTopic { name: String },
-    Produce { topic: String, records: Vec<Record> },
-    InitProducer { name: String },
+    CreateTopic {
+        name: String,
+    },
+    Produce {
+        topic: String,
+        records: Vec<Record>,
+    },
+    InitProducer {
+        name: String,
+    },
+    ProduceIdempotent {
+        topic: String,
+        stamp: ProducerStamp,
+        records: Vec<Record>,
+    },
 }
 
 /// The result of a committed write.
 pub(crate) enum WriteOutcome {
-    TopicCreated { id: TopicId, created: bool },
+    TopicCreated {
+        id: TopicId,
+        created: bool,
+    },
     Produced(Produced),
+    /// A stamped batch that was already in the topic. Nothing was
+    /// written, and these are the offsets it got the first time.
+    Repeated(Produced),
     ProducerReady(Registered),
 }
 
@@ -609,6 +627,24 @@ impl Driver {
             WriteOp::InitProducer { name } => {
                 state.prepare_init_producer(&name).map(Prepared::Propose)
             }
+            WriteOp::ProduceIdempotent {
+                topic,
+                stamp,
+                records,
+            } => {
+                let now = Timestamp::from_system_time(SystemTime::now());
+                match state.prepare_idempotent_produce(&topic, stamp, records, now)? {
+                    IdempotentProduce::Propose(command) => Ok(Prepared::Propose(command)),
+                    // A repeat of the last batch applied is answered
+                    // here and now. Nothing is proposed for it.
+                    IdempotentProduce::Duplicate {
+                        base_offset, count, ..
+                    } => Ok(Prepared::Done(WriteOutcome::Repeated(Produced {
+                        base_offset,
+                        count,
+                    }))),
+                }
+            }
         }
     }
 
@@ -806,7 +842,7 @@ fn outcome(state: &TopicState, applied: &Applied) -> Result<WriteOutcome, Status
         // gets the offsets it was given the first time.
         Applied::Duplicate {
             base_offset, count, ..
-        } => Ok(WriteOutcome::Produced(Produced { base_offset, count })),
+        } => Ok(WriteOutcome::Repeated(Produced { base_offset, count })),
         Applied::Rejected(Rejection::TopicLimit) => Err(to_status(&Error::TooManyTopics)),
         Applied::Rejected(Rejection::UnknownTopic(id)) => {
             Err(Status::not_found(format!("{id} does not exist")))
@@ -916,6 +952,29 @@ mod tests {
         match engine.write(WriteOp::InitProducer { name }).await? {
             WriteOutcome::ProducerReady(registered) => Ok(registered),
             _ => panic!("expected a registration"),
+        }
+    }
+
+    /// A batch for the `audit` topic that carries `producer`'s stamp.
+    fn stamped(producer: &Registered, sequence: u64, values: &[&str]) -> WriteOp {
+        WriteOp::ProduceIdempotent {
+            topic: "audit".into(),
+            stamp: ProducerStamp {
+                producer: producer.id,
+                epoch: producer.epoch,
+                sequence: Sequence::new(sequence),
+            },
+            records: values.iter().map(|value| Record::new(*value)).collect(),
+        }
+    }
+
+    /// Writes a batch. Gives its first offset, its record count, and
+    /// whether it was a repeat that wrote nothing.
+    async fn put(engine: &Engine, op: WriteOp) -> Result<(u64, u32, bool), Status> {
+        match engine.write(op).await? {
+            WriteOutcome::Produced(p) => Ok((p.base_offset.get(), p.count, false)),
+            WriteOutcome::Repeated(p) => Ok((p.base_offset.get(), p.count, true)),
+            _ => panic!("expected a produce result"),
         }
     }
 
@@ -1083,6 +1142,171 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn a_stamped_batch_is_written_once() {
+        let (engine, handle, _metrics, dir) = open("idempotent").await;
+        let name = "audit".to_owned();
+        assert!(engine.write(WriteOp::CreateTopic { name }).await.is_ok());
+        let planck = register(&engine, "planck").await.unwrap();
+        let refusal = |result: Result<(u64, u32, bool), Status>| {
+            producer_error::from_status(&result.unwrap_err())
+        };
+
+        let first = put(&engine, stamped(&planck, 0, &["a", "b"])).await;
+        assert_eq!(first.unwrap(), (0, 2, false));
+
+        // The same batch again gets the same offsets. The leader knows
+        // it for a repeat, so the log does not grow.
+        let before = engine.snapshot().await.unwrap().last;
+        let again = put(&engine, stamped(&planck, 0, &["a", "b"])).await;
+        assert_eq!(again.unwrap(), (0, 2, true));
+        assert_eq!(engine.snapshot().await.unwrap().last, before);
+
+        let next = put(&engine, stamped(&planck, 1, &["c"])).await;
+        assert_eq!(next.unwrap(), (2, 1, false));
+
+        // Each way of getting it wrong has its own refusal.
+        let conflict = put(&engine, stamped(&planck, 1, &["x"])).await;
+        assert_eq!(refusal(conflict), Some(ProducerError::SequenceConflict));
+        let old = put(&engine, stamped(&planck, 0, &["a", "b"])).await;
+        let last = Sequence::new(1);
+        assert_eq!(
+            refusal(old),
+            Some(ProducerError::SequenceCommitted { last })
+        );
+        let gap = put(&engine, stamped(&planck, 3, &["e"])).await;
+        let expected = Sequence::new(2);
+        assert_eq!(
+            refusal(gap),
+            Some(ProducerError::OutOfSequence { expected })
+        );
+        let stranger = Registered {
+            id: ProducerId::new(9),
+            epoch: ProducerEpoch::FIRST,
+            topics: Vec::new(),
+        };
+        let unknown = put(&engine, stamped(&stranger, 0, &["a"])).await;
+        assert_eq!(refusal(unknown), Some(ProducerError::UnknownProducer));
+
+        // A missing topic is not a refusal of the producer.
+        let missing = WriteOp::ProduceIdempotent {
+            topic: "nope".into(),
+            stamp: ProducerStamp {
+                producer: planck.id,
+                epoch: planck.epoch,
+                sequence: Sequence::new(2),
+            },
+            records: vec![Record::new("d")],
+        };
+        let missing = put(&engine, missing).await.unwrap_err();
+        assert_eq!(missing.code(), Code::NotFound);
+        assert_eq!(producer_error::from_status(&missing), None);
+
+        // A second instance registers. It is told how far the first
+        // one got, and the first one is shut out.
+        let newer = register(&engine, "planck").await.unwrap();
+        assert_eq!(newer.epoch, ProducerEpoch::new(2));
+        assert_eq!(
+            newer.topics,
+            [TopicProgress {
+                topic: "audit".into(),
+                last_sequence: Sequence::new(1),
+                last_base_offset: Offset::new(2),
+                last_count: 1,
+            }]
+        );
+        let fenced = engine.write(stamped(&planck, 2, &["d"])).await;
+        let fenced = fenced.err().expect("the old epoch is fenced");
+        assert_eq!(
+            producer_error::from_status(&fenced),
+            Some(ProducerError::Fenced {
+                current: newer.epoch
+            })
+        );
+        assert!(!redirect::is_not_leader(&fenced));
+
+        // The new instance may send the last batch again, and goes on
+        // from there.
+        let resent = put(&engine, stamped(&newer, 1, &["c"])).await;
+        assert_eq!(resent.unwrap(), (2, 1, true));
+        let onward = put(&engine, stamped(&newer, 2, &["d"])).await;
+        assert_eq!(onward.unwrap(), (3, 1, false));
+        close(&engine, handle).await;
+
+        // The table is rebuilt from the log, so a repeat is still a
+        // repeat after a restart.
+        let config = Config::parse_from(["fl-server", "--data-dir", dir.to_str().unwrap()]);
+        let peers = Arc::new(PeerMap::single(NodeId::new(1), "unused"));
+        let (engine, handle) = Engine::open(
+            &config,
+            peers,
+            Arc::new(Metrics::default()),
+            Shutdown::new(),
+        )
+        .await
+        .unwrap();
+        let resent = put(&engine, stamped(&newer, 2, &["d"])).await;
+        assert_eq!(resent.unwrap(), (3, 1, true));
+        let onward = put(&engine, stamped(&newer, 3, &["e"])).await;
+        assert_eq!(onward.unwrap(), (4, 1, false));
+        let end = engine.high_watermark("audit".into()).await.unwrap();
+        assert_eq!(end, Offset::new(5));
+        close(&engine, handle).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Holds a std lock across an await on purpose, like
+    // `queued_writes_share_one_commit`.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn copies_proposed_together_are_settled_when_applied() {
+        const COPIES: usize = 3;
+        let (engine, handle, _metrics, dir) = open("idempotent-queued").await;
+        let name = "audit".to_owned();
+        assert!(engine.write(WriteOp::CreateTopic { name }).await.is_ok());
+        let planck = register(&engine, "planck").await.unwrap();
+        let before = engine.snapshot().await.unwrap().last.index;
+
+        // Stop the Raft thread in the middle of applying a write, and
+        // queue three copies of one batch behind it. When it comes back
+        // it takes all three at once. None is in the topic yet, so the
+        // leader cannot know any of them for a repeat and proposes them
+        // all. Applying them is what tells the copies from the original.
+        let reader = read_lock(&engine.state);
+        let blocker = {
+            let engine = engine.clone();
+            let name = "other".to_owned();
+            tokio::spawn(async move { engine.write(WriteOp::CreateTopic { name }).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut tasks = Vec::new();
+        for _ in 0..COPIES {
+            let engine = engine.clone();
+            let op = stamped(&planck, 0, &["a", "b"]);
+            tasks.push(tokio::spawn(async move { put(&engine, op).await }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(tasks.iter().all(|task| !task.is_finished()));
+        drop(reader);
+
+        assert!(blocker.await.unwrap().is_ok());
+        let mut written = 0;
+        for task in tasks {
+            let (offset, count, duplicate) = task.await.unwrap().unwrap();
+            assert_eq!((offset, count), (0, 2));
+            written += usize::from(!duplicate);
+        }
+        assert_eq!(written, 1);
+        let end = engine.high_watermark("audit".into()).await.unwrap();
+        assert_eq!(end, Offset::new(2));
+        // The other topic and all three copies went through the log.
+        let after = engine.snapshot().await.unwrap().last.index;
+        assert_eq!(after.entries_since(before), COPIES as u64 + 1);
+
+        close(&engine, handle).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_registration_reports_what_the_producer_wrote() {
         use fl_types::{LogEntry, ProducerName, ProducerStamp, RecordBatch, TopicName};
@@ -1200,7 +1424,7 @@ mod tests {
             count: 3,
         };
         match outcome(&repeat) {
-            Ok(WriteOutcome::Produced(produced)) => {
+            Ok(WriteOutcome::Repeated(produced)) => {
                 assert_eq!(produced.base_offset, Offset::new(7));
                 assert_eq!(produced.count, 3);
             }

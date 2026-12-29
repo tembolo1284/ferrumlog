@@ -23,6 +23,13 @@ service Log {
   // shuts out any instance still using the previous one. Returns once
   // the registration is committed.
   rpc InitProducer(InitProducerRequest) returns (InitProducerResponse);
+  // Appends records to a topic for a registered producer. Sending the
+  // same batch again, to any node and any number of times, writes
+  // nothing and returns the offsets it was given the first time. A
+  // refusal names itself in response metadata. See the `producer_error`
+  // module of the fl-proto crate for the keys.
+  rpc ProduceIdempotent(ProduceIdempotentRequest)
+      returns (ProduceIdempotentResponse);
   // Reads one batch of committed records starting at an offset.
   rpc Fetch(FetchRequest) returns (FetchResponse);
   // Streams committed records from a starting point and keeps the stream
@@ -92,6 +99,29 @@ message InitProducerResponse {
   // again reads here whether its last batch was written, and where to
   // go on.
   repeated ProducerProgress progress = 3;
+}
+
+message ProduceIdempotentRequest {
+  string topic = 1;
+  // Committed as a unit and given consecutive offsets.
+  repeated Record records = 2;
+  // The id and epoch from the producer's latest InitProducer.
+  uint32 producer_id = 3;
+  uint32 epoch = 4;
+  // Position of this batch among the producer's batches for the topic.
+  // The first is 0 and each one after it is one higher. A batch sent
+  // again keeps its sequence and its records.
+  uint64 sequence = 5;
+}
+
+message ProduceIdempotentResponse {
+  // Offset of the first record in the request.
+  uint64 base_offset = 1;
+  // Number of records in the request.
+  uint32 count = 2;
+  // True if the batch was already in the topic and this call wrote
+  // nothing.
+  bool duplicate = 3;
 }
 
 // A record together with its position in the topic.

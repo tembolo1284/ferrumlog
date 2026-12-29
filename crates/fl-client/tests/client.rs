@@ -171,6 +171,13 @@ impl fl_proto::Log for Scripted {
         self.reject().await
     }
 
+    async fn produce_idempotent(
+        &self,
+        _: Request<pb::ProduceIdempotentRequest>,
+    ) -> Result<Response<pb::ProduceIdempotentResponse>, Status> {
+        self.reject().await
+    }
+
     async fn fetch(
         &self,
         _: Request<pb::FetchRequest>,

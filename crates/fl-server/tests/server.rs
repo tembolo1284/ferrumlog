@@ -400,6 +400,111 @@ async fn a_producer_registers_over_grpc() {
 }
 
 #[tokio::test]
+async fn a_stamped_batch_is_written_once_over_grpc() {
+    use fl_proto::producer_error::{self, ProducerError};
+    use fl_types::{ProducerEpoch, Sequence};
+
+    let dir = TempDir::new("idempotent");
+    let server = start(&dir).await;
+    let mut client = log_client(&server).await;
+    create(&mut client, "audit").await;
+    let register = pb::InitProducerRequest {
+        name: "planck".into(),
+    };
+    let planck = client.init_producer(register.clone()).await.unwrap();
+    let planck = planck.into_inner();
+
+    let batch = pb::ProduceIdempotentRequest {
+        topic: "audit".into(),
+        records: vec![record("a"), record("b")],
+        producer_id: planck.producer_id,
+        epoch: planck.epoch,
+        sequence: 0,
+    };
+    let first = client.produce_idempotent(batch.clone()).await.unwrap();
+    let first = first.into_inner();
+    assert_eq!(
+        (first.base_offset, first.count, first.duplicate),
+        (0, 2, false)
+    );
+
+    // Sent again and again, it gets the same answer and writes nothing.
+    for _ in 0..3 {
+        let again = client.produce_idempotent(batch.clone()).await.unwrap();
+        let again = again.into_inner();
+        assert_eq!(
+            (again.base_offset, again.count, again.duplicate),
+            (0, 2, true)
+        );
+    }
+    assert_eq!(
+        summary(&fetch(&mut client, "audit", 0).await.records),
+        ["0=a", "1=b"]
+    );
+    assert_eq!(server.metrics().produce_ok.get(), 4);
+    assert_eq!(server.metrics().produce_duplicates.get(), 3);
+    assert_eq!(server.metrics().records_produced.get(), 2);
+
+    // A second instance registers. It is told what the first one
+    // wrote, and the first one is shut out.
+    let newer = client.init_producer(register).await.unwrap().into_inner();
+    assert_eq!(newer.producer_id, planck.producer_id);
+    assert_eq!(newer.epoch, planck.epoch + 1);
+    assert_eq!(
+        newer.progress,
+        [pb::ProducerProgress {
+            topic: "audit".into(),
+            last_sequence: 0,
+            last_base_offset: 0,
+            last_count: 2,
+        }]
+    );
+
+    // The reason for a refusal arrives with the status, in metadata.
+    let late = pb::ProduceIdempotentRequest {
+        records: vec![record("c")],
+        sequence: 1,
+        ..batch.clone()
+    };
+    let status = client.produce_idempotent(late.clone()).await.unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert_eq!(
+        producer_error::from_status(&status),
+        Some(ProducerError::Fenced {
+            current: ProducerEpoch::new(newer.epoch)
+        })
+    );
+    let skipped = pb::ProduceIdempotentRequest {
+        epoch: newer.epoch,
+        sequence: 5,
+        ..late.clone()
+    };
+    let status = client.produce_idempotent(skipped).await.unwrap_err();
+    assert_eq!(status.code(), Code::OutOfRange);
+    assert_eq!(
+        producer_error::from_status(&status),
+        Some(ProducerError::OutOfSequence {
+            expected: Sequence::new(1)
+        })
+    );
+    assert_eq!(server.metrics().produce_err.get(), 2);
+
+    // The new instance carries on where the first one stopped.
+    let onward = pb::ProduceIdempotentRequest {
+        epoch: newer.epoch,
+        ..late
+    };
+    let onward = client
+        .produce_idempotent(onward)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((onward.base_offset, onward.duplicate), (2, false));
+
+    soon(server.stop()).await.unwrap();
+}
+
+#[tokio::test]
 async fn data_survives_a_restart() {
     let dir = TempDir::new("restart");
     {

@@ -3,11 +3,11 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use fl_broker::{FetchLimits, Fetched, FetchedRecord};
+use fl_broker::{FetchLimits, Fetched, FetchedRecord, Produced};
 use fl_net::PeerMap;
 use fl_proto::pb;
 use fl_raft::Role;
-use fl_types::{NodeId, Offset, Record};
+use fl_types::{NodeId, Offset, ProducerEpoch, ProducerId, ProducerStamp, Record, Sequence};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -59,6 +59,44 @@ pub(crate) struct LogService {
     pub shutdown: Shutdown,
 }
 
+impl LogService {
+    /// Commits a batch of records and counts the call. The flag is true
+    /// if the batch was already in the topic and nothing was written.
+    async fn write_records(
+        &self,
+        op: WriteOp,
+        bytes: usize,
+        started: Instant,
+    ) -> Result<(Produced, bool), Status> {
+        let result = match self.engine.write(op).await {
+            Ok(WriteOutcome::Produced(produced)) => Ok((produced, false)),
+            Ok(WriteOutcome::Repeated(produced)) => Ok((produced, true)),
+            Ok(_) => Err(unexpected()),
+            Err(status) => Err(status),
+        };
+        self.metrics
+            .produce_seconds
+            .observe_duration(started.elapsed());
+
+        match result {
+            Ok((produced, duplicate)) => {
+                self.metrics.produce_ok.inc();
+                if duplicate {
+                    self.metrics.produce_duplicates.inc();
+                } else {
+                    self.metrics.records_produced.add(u64::from(produced.count));
+                    self.metrics.bytes_produced.add(bytes as u64);
+                }
+                Ok((produced, duplicate))
+            }
+            Err(status) => {
+                self.metrics.produce_err.inc();
+                Err(status)
+            }
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl fl_proto::Log for LogService {
     async fn create_topic(
@@ -108,30 +146,37 @@ impl fl_proto::Log for LogService {
             topic: request.topic,
             records,
         };
-        let result = match self.engine.write(op).await {
-            Ok(WriteOutcome::Produced(produced)) => Ok(produced),
-            Ok(_) => Err(unexpected()),
-            Err(status) => Err(status),
-        };
-        self.metrics
-            .produce_seconds
-            .observe_duration(started.elapsed());
+        let (produced, _) = self.write_records(op, bytes, started).await?;
+        Ok(Response::new(pb::ProduceResponse {
+            base_offset: produced.base_offset.get(),
+            count: produced.count,
+        }))
+    }
 
-        match result {
-            Ok(produced) => {
-                self.metrics.produce_ok.inc();
-                self.metrics.records_produced.add(u64::from(produced.count));
-                self.metrics.bytes_produced.add(bytes as u64);
-                Ok(Response::new(pb::ProduceResponse {
-                    base_offset: produced.base_offset.get(),
-                    count: produced.count,
-                }))
-            }
-            Err(status) => {
-                self.metrics.produce_err.inc();
-                Err(status)
-            }
-        }
+    async fn produce_idempotent(
+        &self,
+        request: Request<pb::ProduceIdempotentRequest>,
+    ) -> Result<Response<pb::ProduceIdempotentResponse>, Status> {
+        let started = Instant::now();
+        let request = request.into_inner();
+        let records: Vec<Record> = request.records.into_iter().map(Into::into).collect();
+        let bytes: usize = records.iter().map(Record::payload_len).sum();
+
+        let op = WriteOp::ProduceIdempotent {
+            topic: request.topic,
+            stamp: ProducerStamp {
+                producer: ProducerId::new(request.producer_id),
+                epoch: ProducerEpoch::new(request.epoch),
+                sequence: Sequence::new(request.sequence),
+            },
+            records,
+        };
+        let (produced, duplicate) = self.write_records(op, bytes, started).await?;
+        Ok(Response::new(pb::ProduceIdempotentResponse {
+            base_offset: produced.base_offset.get(),
+            count: produced.count,
+            duplicate,
+        }))
     }
 
     async fn init_producer(
