@@ -13,6 +13,7 @@ use tonic::{Status, Streaming};
 
 use crate::config::{normalize, ClientConfig};
 use crate::error::{is_transient, never_sent, Error, Result};
+use crate::producer::Producer;
 use crate::subscribe::Subscription;
 use crate::types::{
     batch, Batch, FetchOptions, NodeStatus, Produced, ProducedOnce, Registration, StartAt,
@@ -157,7 +158,9 @@ impl Client {
     }
 
     /// Registers a producer under `name` and returns the id and epoch its
-    /// writes must carry, along with how far it has written.
+    /// writes must carry, along with how far it has written. Most
+    /// callers want [`Client::producer`], which does this and keeps
+    /// track of the rest.
     ///
     /// Registering a name again raises its epoch. From then on the
     /// cluster refuses writes that carry an older one, so a producer
@@ -174,8 +177,23 @@ impl Client {
         Ok(reply.into())
     }
 
+    /// Registers a producer under `name` and returns a handle that
+    /// numbers its batches and keeps to the rules for sending them. This
+    /// is the way to write each batch once.
+    ///
+    /// Like [`Client::init_producer`], it shuts out every earlier
+    /// instance with the same name.
+    pub async fn producer(&self, name: &str) -> Result<Producer> {
+        let registration = self.init_producer(name).await?;
+        Ok(Producer::new(self.clone(), name.to_owned(), registration))
+    }
+
     /// Appends a batch that carries a producer's stamp. Returns once it
     /// is committed.
+    ///
+    /// This is the call a [`Producer`] makes. Use it directly only when
+    /// something else keeps track of the id, the epoch and the
+    /// sequences.
     ///
     /// The cluster writes a stamped batch once, however often it is
     /// sent. So unlike [`Client::produce`], this is sent again when its

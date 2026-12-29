@@ -30,15 +30,19 @@
 //!
 //! # Writing once
 //!
-//! A producer that registers with [`Client::init_producer`] gets an id
-//! and an epoch. A batch sent with [`Client::produce_idempotent`] carries
-//! them and a sequence, and the cluster writes such a batch once however
-//! often it arrives. The client therefore sends it again when its outcome
-//! is unknown, and a record cannot appear twice.
+//! A [`Producer`], from [`Client::producer`], registers under a name and
+//! gets an id and an epoch. Every batch it sends carries them and a
+//! sequence, and the cluster writes such a batch once however often it
+//! arrives. So a batch whose outcome is unknown is sent again, and a
+//! record cannot appear twice.
 //!
 //! The cluster refuses a batch that breaks the rules, for example one
 //! that skips a sequence or comes from an instance that has since been
 //! replaced. [`Error::producer_error`] tells these refusals apart.
+//!
+//! [`Client::init_producer`] and [`Client::produce_idempotent`] are the
+//! two calls underneath, for a caller that keeps the id, the epoch and
+//! the sequences itself.
 //!
 //! # Example
 //!
@@ -61,6 +65,7 @@
 mod client;
 mod config;
 mod error;
+mod producer;
 mod subscribe;
 mod types;
 
@@ -68,6 +73,7 @@ pub use client::Client;
 pub use config::ClientConfig;
 pub use error::{Error, Result};
 pub use fl_proto::ProducerError;
+pub use producer::Producer;
 pub use subscribe::Subscription;
 pub use types::{
     Batch, ConsumedRecord, FetchOptions, NodeStatus, Peer, Produced, ProducedOnce, Registration,

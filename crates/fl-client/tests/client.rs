@@ -570,6 +570,178 @@ async fn a_stamped_batch_is_sent_again_when_its_outcome_is_unknown() {
 }
 
 #[tokio::test]
+async fn a_producer_numbers_its_batches_and_can_be_replaced() {
+    use fl_client::ProducerError;
+    use fl_types::{ProducerEpoch, ProducerId, Sequence};
+
+    let dir = TempDir::new("producer");
+    let server = start_server(&dir).await;
+    let client = Client::new(fast([server.grpc_addr().to_string()])).unwrap();
+    client.create_topic("audit").await.unwrap();
+
+    let mut first = client.producer("planck").await.unwrap();
+    assert_eq!(first.name(), "planck");
+    assert_eq!(first.id(), ProducerId::new(1));
+    assert_eq!(first.epoch(), ProducerEpoch::FIRST);
+    assert_eq!(first.next_sequence("audit"), Sequence::ZERO);
+
+    let written = first.send("audit", records(&["a", "b"])).await.unwrap();
+    assert_eq!(
+        (written.base_offset, written.count, written.duplicate),
+        (Offset::ZERO, 2, false)
+    );
+    let written = first.send("audit", records(&["c"])).await.unwrap();
+    assert_eq!(written.base_offset, Offset::new(2));
+    assert_eq!(first.next_sequence("audit"), Sequence::new(2));
+    assert!(first.unsettled("audit").is_none());
+
+    // A refusal that is not about who the producer is settles the
+    // batch: it is dropped and its sequence is not used up.
+    let error = first.send("nope", records(&["x"])).await.unwrap_err();
+    assert_eq!(error.code(), Some(Code::NotFound));
+    assert!(first.unsettled("nope").is_none());
+    assert_eq!(first.next_sequence("nope"), Sequence::ZERO);
+
+    // Another instance takes the name. It starts where the first one
+    // got to, and the first one is shut out.
+    let mut second = client.producer("planck").await.unwrap();
+    assert_eq!(second.id(), first.id());
+    assert_eq!(second.epoch(), ProducerEpoch::new(2));
+    assert_eq!(second.next_sequence("audit"), Sequence::new(2));
+
+    let late = records(&["late"]);
+    let error = first.send("audit", late.clone()).await.unwrap_err();
+    let current = second.epoch();
+    assert_eq!(
+        error.producer_error(),
+        Some(ProducerError::Fenced { current })
+    );
+    // Being fenced says nothing about the batch, so the producer keeps
+    // it, and lets nothing else go to the topic in the meantime.
+    assert_eq!(first.unsettled("audit"), Some(&late[..]));
+    assert_eq!(first.next_sequence("audit"), Sequence::new(2));
+    let error = first.send("audit", records(&["other"])).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Unsettled { topic } if topic == "audit"),
+        "{error:?}"
+    );
+
+    // The first one takes the name back and sends the batch again. It
+    // had not been written, so it is written now.
+    first.register_again().await.unwrap();
+    assert_eq!(first.epoch(), ProducerEpoch::new(3));
+    let written = first
+        .resend("audit")
+        .await
+        .unwrap()
+        .expect("a batch is open");
+    assert_eq!(
+        (written.base_offset, written.duplicate),
+        (Offset::new(3), false)
+    );
+    assert!(first.unsettled("audit").is_none());
+    assert!(first.resend("audit").await.unwrap().is_none());
+    assert_eq!(first.next_sequence("audit"), Sequence::new(3));
+
+    // Now the second one is the one shut out.
+    let error = second.send("audit", records(&["x"])).await.unwrap_err();
+    assert!(matches!(
+        error.producer_error(),
+        Some(ProducerError::Fenced { .. })
+    ));
+
+    let batch = client
+        .fetch("audit", Offset::ZERO, FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(summary(&batch.records), ["0=a", "1=b", "2=c", "3=late"]);
+    soon(server.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_producer_keeps_a_batch_until_it_is_answered() {
+    use fl_types::{ProducerStamp, Sequence};
+
+    let dir = TempDir::new("producer-unknown");
+    // A fixed address, so the node can come back where the client
+    // expects it.
+    let addr = free_addr().to_string();
+    let start = || async {
+        Server::start(server_config(dir.path(), &addr))
+            .await
+            .unwrap()
+    };
+    let server = start().await;
+    let client = Client::new(fast([addr.clone()])).unwrap();
+    client.create_topic("audit").await.unwrap();
+    let mut producer = client.producer("planck").await.unwrap();
+    producer.send("audit", records(&["a"])).await.unwrap();
+
+    // The node goes away. No answer means the batch stays open.
+    soon(server.stop()).await.unwrap();
+    let second = records(&["b"]);
+    let error = soon(producer.send("audit", second.clone()))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Unavailable { .. }), "{error:?}");
+    assert_eq!(producer.unsettled("audit"), Some(&second[..]));
+    assert_eq!(producer.next_sequence("audit"), Sequence::new(1));
+    // Nothing else may overtake it.
+    let error = soon(producer.send("audit", records(&["c"])))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Unsettled { .. }), "{error:?}");
+
+    // The node is back. The same batch, handed to `send` again, goes
+    // out with the sequence it had.
+    let server = start().await;
+    let written = soon(producer.send("audit", second)).await.unwrap();
+    assert_eq!(
+        (written.base_offset, written.duplicate),
+        (Offset::new(1), false)
+    );
+    assert!(producer.unsettled("audit").is_none());
+
+    // Once more, and this time the batch did get in before the answer
+    // was lost. Here another caller writes it, standing in for the try
+    // that got through.
+    soon(server.stop()).await.unwrap();
+    let third = records(&["c"]);
+    let error = soon(producer.send("audit", third.clone()))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Unavailable { .. }), "{error:?}");
+    let server = start().await;
+    let stamp = ProducerStamp {
+        producer: producer.id(),
+        epoch: producer.epoch(),
+        sequence: producer.next_sequence("audit"),
+    };
+    let landed = soon(client.produce_idempotent("audit", stamp, third))
+        .await
+        .unwrap();
+    assert_eq!(
+        (landed.base_offset, landed.duplicate),
+        (Offset::new(2), false)
+    );
+    // Sending it again finds it there, with the offsets it was given.
+    let settled = soon(producer.resend("audit")).await.unwrap();
+    let settled = settled.expect("a batch is open");
+    assert_eq!(
+        (settled.base_offset, settled.duplicate),
+        (Offset::new(2), true)
+    );
+    assert_eq!(producer.next_sequence("audit"), Sequence::new(3));
+
+    let batch = client
+        .fetch("audit", Offset::ZERO, FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(summary(&batch.records), ["0=a", "1=b", "2=c"]);
+    soon(server.stop()).await.unwrap();
+}
+
+#[tokio::test]
 async fn connect_reports_an_unreachable_cluster() {
     let dead = dead_addr().await.to_string();
     let result = soon(Client::connect(fast([dead]))).await;

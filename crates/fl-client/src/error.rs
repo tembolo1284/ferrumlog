@@ -38,6 +38,14 @@ pub enum Error {
     },
     /// A reply was missing something the protocol requires.
     Protocol(&'static str),
+    /// A [`Producer`](crate::Producer) was given a different batch for a
+    /// topic while an earlier batch for it has not been answered. Nothing
+    /// was sent. Send the earlier one again first, for example with
+    /// [`Producer::resend`](crate::Producer::resend).
+    Unsettled {
+        /// The topic with the unanswered batch.
+        topic: String,
+    },
 }
 
 impl Error {
@@ -83,6 +91,10 @@ impl fmt::Display for Error {
                 )
             }
             Error::Protocol(reason) => write!(f, "malformed reply: {reason}"),
+            Error::Unsettled { topic } => write!(
+                f,
+                "an earlier batch for topic {topic:?} has not been answered"
+            ),
         }
     }
 }
@@ -212,5 +224,13 @@ mod tests {
             Error::Protocol("record missing").to_string(),
             "malformed reply: record missing"
         );
+        let unsettled = Error::Unsettled {
+            topic: "audit".into(),
+        };
+        assert_eq!(
+            unsettled.to_string(),
+            "an earlier batch for topic \"audit\" has not been answered"
+        );
+        assert_eq!(unsettled.code(), None);
     }
 }
