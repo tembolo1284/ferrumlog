@@ -52,6 +52,7 @@ use std::time::{Duration, Instant, SystemTime};
 use fl_broker::{Applied, CreateTopic, FetchLimits, Fetched, Produced, Rejection, TopicInfo};
 use fl_broker::{Error, TopicState};
 use fl_net::{PeerMap, ReplySink, RequestSink, SharedLog, Transport, TransportOptions};
+use fl_proto::producer_error::{self, ProducerError};
 use fl_proto::redirect::{self, LeaderHint};
 use fl_raft::{Node, ProposeError, Ready, Role};
 use fl_storage::{HardStateStore, Log, LogConfig, SyncPolicy};
@@ -787,17 +788,22 @@ fn outcome(applied: &Applied) -> Result<WriteOutcome, Status> {
 /// Maps a refusal by the state machine to the gRPC status a client sees.
 ///
 /// Every code here is one the client library treats as final, so a
-/// refused write is never sent again on its own.
+/// refused write is never sent again on its own. A refusal that concerns
+/// the producer also names itself in the response metadata. See
+/// [`fl_proto::producer_error`].
 fn rejection_status(rejection: &Rejection) -> Status {
     let message = rejection.to_string();
-    match rejection {
-        Rejection::UnknownTopic(_) | Rejection::UnknownProducer(_) => Status::not_found(message),
-        Rejection::TopicLimit | Rejection::ProducerLimit => Status::resource_exhausted(message),
-        Rejection::ProducerFenced { .. } => Status::failed_precondition(message),
-        Rejection::OutOfSequence { .. } => Status::out_of_range(message),
-        Rejection::SequenceCommitted { .. } => Status::already_exists(message),
-        Rejection::SequenceConflict => Status::invalid_argument(message),
-    }
+    let error = match *rejection {
+        Rejection::UnknownTopic(_) => return Status::not_found(message),
+        Rejection::TopicLimit => return Status::resource_exhausted(message),
+        Rejection::UnknownProducer(_) => ProducerError::UnknownProducer,
+        Rejection::ProducerFenced { current } => ProducerError::Fenced { current },
+        Rejection::OutOfSequence { expected } => ProducerError::OutOfSequence { expected },
+        Rejection::SequenceCommitted { last } => ProducerError::SequenceCommitted { last },
+        Rejection::SequenceConflict => ProducerError::SequenceConflict,
+        Rejection::ProducerLimit => ProducerError::ProducerLimit,
+    };
+    producer_error::status(error, message)
 }
 
 /// Maps a broker error to the gRPC status a client sees.
@@ -1073,6 +1079,51 @@ mod tests {
             assert_eq!(applied.message(), refused.message());
             // None of these is a redirect to another node.
             assert!(!redirect::is_not_leader(&applied), "{rejection:?}");
+        }
+    }
+
+    #[test]
+    fn producer_refusals_name_themselves_in_metadata() {
+        use fl_types::{ProducerEpoch, ProducerId, Sequence};
+
+        let epoch = ProducerEpoch::new(2);
+        let sequence = Sequence::new(5);
+        let cases = [
+            (
+                Rejection::UnknownProducer(ProducerId::new(4)),
+                ProducerError::UnknownProducer,
+            ),
+            (
+                Rejection::ProducerFenced { current: epoch },
+                ProducerError::Fenced { current: epoch },
+            ),
+            (
+                Rejection::OutOfSequence { expected: sequence },
+                ProducerError::OutOfSequence { expected: sequence },
+            ),
+            (
+                Rejection::SequenceCommitted { last: sequence },
+                ProducerError::SequenceCommitted { last: sequence },
+            ),
+            (Rejection::SequenceConflict, ProducerError::SequenceConflict),
+            (Rejection::ProducerLimit, ProducerError::ProducerLimit),
+        ];
+        for (rejection, error) in cases {
+            // Applied from the log, and refused before proposing, must
+            // name the same refusal.
+            let applied = outcome(&Applied::Rejected(rejection)).err().unwrap();
+            let refused = to_status(&Error::Rejected(rejection));
+            assert_eq!(producer_error::from_status(&applied), Some(error));
+            assert_eq!(producer_error::from_status(&refused), Some(error));
+        }
+
+        // A refusal that is about the topic names no producer error.
+        for rejection in [
+            Rejection::TopicLimit,
+            Rejection::UnknownTopic(TopicId::new(9)),
+        ] {
+            let status = outcome(&Applied::Rejected(rejection)).err().unwrap();
+            assert_eq!(producer_error::from_status(&status), None);
         }
     }
 

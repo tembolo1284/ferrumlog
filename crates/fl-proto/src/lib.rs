@@ -14,6 +14,8 @@
 //!   send anything.
 //! * [`redirect`] carries the "I am not the leader, try this node" hint in
 //!   gRPC metadata.
+//! * [`producer_error`] carries the reason a producer was refused, the
+//!   same way.
 //!
 //! Nothing here opens a socket. Transport setup belongs to `fl-net`,
 //! `fl-server`, and `fl-client`.
@@ -25,9 +27,11 @@ pub mod pb {
 }
 
 mod convert;
+pub mod producer_error;
 pub mod redirect;
 
 pub use convert::ConvertError;
+pub use producer_error::ProducerError;
 
 pub use pb::admin_client::AdminClient;
 pub use pb::admin_server::{Admin, AdminServer};
