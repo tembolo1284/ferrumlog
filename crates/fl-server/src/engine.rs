@@ -135,6 +135,9 @@ pub(crate) struct TopicProgress {
 
 type WriteReply = oneshot::Sender<Result<WriteOutcome, Status>>;
 
+/// A client's reply channel and what to send on it.
+type Answer = (WriteReply, Result<WriteOutcome, Status>);
+
 enum Input {
     /// One unit of Raft time has passed.
     Tick,
@@ -684,17 +687,25 @@ impl Driver {
             self.transport.send(message);
         }
 
-        // 4. Apply what is committed and answer the clients.
-        self.apply(batch.commit)?;
+        // 4. Apply what is committed and answer the clients. They hear
+        // last, so whatever a client looks at once it has its answer
+        // already shows its write: the status, the metrics, and the
+        // commit that subscriptions wait on.
+        let answers = self.apply(batch.commit)?;
         self.drop_orphans();
         self.publish();
+        for (reply, result) in answers {
+            // The caller may have gone away. That is not our problem.
+            let _ = reply.send(result);
+        }
         Ok(())
     }
 
     /// Applies entries up to `commit` and resolves the writes among them.
-    fn apply(&mut self, commit: LogIndex) -> Result<(), Error> {
+    /// Returns the answers for the caller to send.
+    fn apply(&mut self, commit: LogIndex) -> Result<Vec<Answer>, Error> {
         if commit <= self.applied {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // Results are only needed for entries a client is waiting on.
         // Skipping the rest matters at startup, when the whole log is
@@ -720,6 +731,7 @@ impl Driver {
         self.applied = commit;
         debug!(applied = %commit, "applied");
 
+        let mut answers = Vec::new();
         while let Some(front) = self.pending.front() {
             if front.id.index > commit {
                 break;
@@ -744,12 +756,11 @@ impl Driver {
             } else {
                 Err(leadership_lost())
             };
-            // The caller may have gone away. That is not our problem.
-            let _ = pending.reply.send(result);
+            answers.push((pending.reply, result));
         }
 
         self.committed.send_replace(commit.get());
-        Ok(())
+        Ok(answers)
     }
 
     /// Fails the writes this node can no longer vouch for. Once it stops
@@ -1093,6 +1104,29 @@ mod tests {
         let topics = engine.topics().await.unwrap();
         assert_eq!(topics.len(), 1);
         assert_eq!(topics[0].high_watermark, Offset::new(1));
+        close(&engine, handle).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_write_is_published_before_it_is_answered() {
+        let (engine, handle, metrics, dir) = open("published").await;
+        let name = "quotes".to_owned();
+        assert!(engine.write(WriteOp::CreateTopic { name }).await.is_ok());
+
+        // Whatever a client looks at once it has its answer must already
+        // show its write. Many rounds, because answering first lost this
+        // race only now and then.
+        for _ in 0..200 {
+            let index = *engine.committed().borrow() + 1;
+            assert!(engine.write(produce("x")).await.is_ok());
+            assert_eq!(*engine.committed().borrow(), index);
+            assert_eq!(engine.view.borrow().commit, LogIndex::new(index));
+            let index = i64::try_from(index).unwrap();
+            assert_eq!(metrics.commit_index.get(), index);
+            assert_eq!(metrics.log_last_index.get(), index);
+        }
+
         close(&engine, handle).await;
         let _ = std::fs::remove_dir_all(&dir);
     }

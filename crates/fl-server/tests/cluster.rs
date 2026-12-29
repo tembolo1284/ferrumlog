@@ -46,10 +46,33 @@ async fn soon<T>(future: impl Future<Output = T>) -> T {
         .expect("timed out")
 }
 
-/// Reserves a loopback port by binding it and letting it go again.
+/// Picks a loopback port for a node to listen on later.
+///
+/// The port has to be free when the node gets round to binding it, and
+/// again whenever a stopped node comes back. A port the system picks on
+/// its own is not safe for that. Once it is let go, the system can hand
+/// it to any connection another test opens. So these come from below
+/// the range the system picks from, and each is handed out once per
+/// process.
 fn free_addr() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+    use std::sync::atomic::AtomicU16;
+
+    const FIRST: u16 = 20_000;
+    const COUNT: u16 = 10_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    // Where to begin depends on the process, so two test runs at the
+    // same time rarely try the same ports.
+    let start = (u64::from(std::process::id()) * 7_919 % u64::from(COUNT)) as u16;
+    for _ in 0..COUNT {
+        let step = NEXT.fetch_add(1, Ordering::Relaxed) % COUNT;
+        let port = FIRST + (start + step) % COUNT;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        // Skip a port that something else is listening on.
+        if std::net::TcpListener::bind(addr).is_ok() {
+            return addr;
+        }
+    }
+    panic!("no free loopback port");
 }
 
 fn record(value: &str) -> pb::Record {
