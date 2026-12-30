@@ -106,15 +106,24 @@ and catches up.
   leader.
 - **Damage is detected, not hidden.** Every record carries a CRC-32C that is
   checked on every read.
+- **A producer's batch is written once.** A registered producer stamps
+  each batch, and the cluster commits a stamped batch once, however often
+  it is sent and whichever node it reaches. That holds across a leader
+  change and across a restart of every node. See
+  [Writing each batch once](#writing-each-batch-once).
 
 What it does not do yet:
 
 - **No TLS and no authentication**, for clients or between nodes. The
   defaults bind to loopback. Do not expose the ports to the internet.
-- **No exactly-once delivery.** A write that fails with "outcome unknown",
-  for example because the leader changed under it, may or may not have
-  been committed. The client library does not send it again unless you ask
-  it to, because that could write it twice.
+- **Only a producer's writes are safe to send again.** A plain write that
+  fails with "outcome unknown", for example because the leader changed
+  under it, may or may not have been committed. The client library does
+  not send it again unless you ask it to, because that could write it
+  twice.
+- **No transactions.** A batch goes to one topic. Nothing writes to
+  several topics as a unit, and nothing ties what a consumer has read to
+  what it writes.
 - **Reads can be slightly behind.** Any node serves reads from what it has
   applied. A follower, or a leader that has just been replaced, can lag by
   a moment.
@@ -163,6 +172,50 @@ to each follower, so throughput grows with concurrency.
 new commits. A slow consumer slows only its own stream. The client library
 reconnects after a dropped connection and resumes at the next offset.
 
+## Writing each batch once
+
+A write whose answer is lost leaves the sender not knowing whether it was
+committed, and sending it again could write it twice. A producer gets
+around that.
+
+A producer registers under a name and is given an id and an epoch. Each
+batch it sends carries both, and a sequence that counts its batches for
+the topic from 0. For each producer and topic the cluster keeps the last
+sequence it committed and that batch's offsets. Then:
+
+- The next sequence is appended.
+- The last sequence again, with the same records, appends nothing and is
+  answered with the offsets it got the first time.
+- Anything else is refused: a sequence that skips ahead, an older one, or
+  the last one with different records.
+
+So a producer that gets no answer sends the same batch again, to any
+node, until it is answered. It has two rules to keep: one batch on its
+way per topic, and a batch that is sent again is not changed. `Producer`
+in `fl-client` keeps them for you.
+
+Registering a name again raises its epoch and shuts out whoever held the
+name before, whose writes are refused from then on. The registration
+also reports the last sequence and offsets for each topic, so a producer
+that starts again knows where it stood.
+
+There is room for 1,024 producers and 65,536 pairs of producer and
+topic. Neither is ever forgotten.
+
+### Upgrading
+
+A build from before producers existed cannot read what they put in the
+log.
+
+- **Upgrade every node before any producer registers.** An older node
+  rejects those entries, so a cluster of mixed builds must not see one.
+- **There is no way back after that.** Once a producer has registered, an
+  older build refuses to open the log. It stops, where otherwise it would
+  take the entries for a torn write and cut them off.
+
+A log that holds nothing from a producer still opens with the older
+build.
+
 ## Raft and the simulator
 
 `fl-raft` is Raft written from scratch as a pure state machine. It
@@ -180,10 +233,17 @@ same entry applied at each index on every node, and no committed entry
 ever missing from a later leader. Every run is decided by its seed, so a
 failure replays exactly.
 
+With `--producers` it also runs producers that send a batch again whenever
+no answer comes. Their requests and answers are lost, repeated, and
+delayed, and they die and start again. The simulator checks that no batch
+is in the topic twice, that each producer's batches are in the order it
+sent them, and that what a producer was told is true.
+
 ```bash
 ./build.sh sim                                # 100 seeds, moderate faults
 ./build.sh sim --count 2000 --profile harsh
 ./build.sh sim --seed 282 --count 1 --trace   # replay one seed
+./build.sh sim --count 2000 --producers 3 --profile harsh --full-restarts
 ```
 
 ## Crates
@@ -260,6 +320,7 @@ node is serving and 503 once it is shutting down.
 | `ferrumlog_produce_requests_total`    | counter   | Produce calls, labelled by `result`   |
 | `ferrumlog_records_produced_total`    | counter   | Records committed                     |
 | `ferrumlog_bytes_produced_total`      | counter   | Key and value bytes committed         |
+| `ferrumlog_produce_duplicates_total`  | counter   | Repeated batches that wrote nothing   |
 | `ferrumlog_produce_duration_seconds`  | histogram | Produce latency as the server sees it |
 | `ferrumlog_fetch_requests_total`      | counter   | Fetches and subscription reads        |
 | `ferrumlog_records_fetched_total`     | counter   | Records returned to consumers         |
@@ -306,6 +367,9 @@ behind a firewall that limits who can connect.
 fl topics                               list topics
 fl create-topic <name>                  create a topic
 fl produce <topic> [values...]          append records, or read lines from stdin
+    --producer-id <id> --epoch <n>      write as a registered producer
+    --sequence <n>                      sequence of the first request
+fl init-producer <name>                 register a producer, print id and epoch
 fl consume <topic>                      print records and stop at the end
     --from earliest|latest|<offset>     where to start (default earliest)
     --follow                            keep printing new records
@@ -317,6 +381,24 @@ fl status                               show every node
 `FERRUMLOG_ENDPOINTS`, as a comma-separated list. Output from `consume` is
 offset, key, and value separated by tabs, with `-` for a record that has no
 key.
+
+To write records once however often the command is run, register a
+producer and pass on what it prints:
+
+```text
+$ fl init-producer planck-audit
+producer planck-audit: id 1, epoch 1
+nothing written yet, every topic starts at sequence 0
+$ fl produce audit "fill 1" --producer-id 1 --epoch 1 --sequence 0
+sequence 0: wrote 1 record to audit, offsets 0 to 0
+next sequence 1
+$ fl produce audit "fill 1" --producer-id 1 --epoch 1 --sequence 0
+sequence 0: 1 record was already in audit, offsets 0 to 0
+next sequence 1
+```
+
+Only the last request to a topic can be sent again like this. An older
+one is refused, not written a second time.
 
 ## Using the client library
 
@@ -339,6 +421,25 @@ async fn main() -> Result<(), fl_client::Error> {
         let batch = subscription.next().await?;
         for consumed in batch.records {
             println!("{} {:?}", consumed.offset, consumed.record.value);
+        }
+    }
+}
+```
+
+A producer writes each batch once. Give `send` the same batch again when
+no node answered:
+
+```rust
+use fl_client::{Client, Error, ProducedOnce};
+use fl_types::Record;
+
+async fn audit(client: &Client) -> Result<ProducedOnce, Error> {
+    let mut producer = client.producer("planck-audit").await?;
+    let batch = vec![Record::new("fill 1")];
+    loop {
+        match producer.send("audit", batch.clone()).await {
+            Err(Error::Unavailable { .. }) => continue,
+            answer => return answer,
         }
     }
 }
@@ -382,5 +483,5 @@ build.sh             build, check, run, demo, cluster, sim, bench
 - [x] Archiving sealed segments to S3, with verified restore
 - [ ] True tiering: dropping local segments that are in S3
 - [ ] TLS and authentication
-- [ ] Idempotent producer, so retried writes cannot duplicate
+- [x] Idempotent producer, so retried writes cannot duplicate
 
