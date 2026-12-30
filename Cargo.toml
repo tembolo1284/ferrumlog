@@ -32,6 +32,8 @@ rustls-webpki = { version = "0.103", default-features = false, features = ["std"
 rustls-pki-types = "1"
 # Chooses the crypto backend for the TLS listener. Also already in the build.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# Lets the client open a TLS connection of its own. Also already in the build.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 # Makes throwaway certificates for the TLS tests. Never part of a release build.
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 

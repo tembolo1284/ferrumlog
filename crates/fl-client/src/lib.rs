@@ -72,6 +72,11 @@
 //! [`Error::Tls`] and is not retried, because a wrong certificate does
 //! not get better with time.
 //!
+//! Before the first request to a node, and again after a connection to
+//! it has broken, the client asks the node whether it accepts the
+//! certificate. That costs one short connection. Without it, a node's
+//! refusal is often lost on the way and looks like a node that is down.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -98,6 +103,7 @@ mod flags;
 mod producer;
 mod subscribe;
 mod types;
+mod verdict;
 
 pub use client::Client;
 pub use config::ClientConfig;

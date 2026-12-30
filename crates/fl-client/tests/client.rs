@@ -1342,3 +1342,71 @@ async fn a_redirect_is_followed_over_tls() {
         soon(server.stop()).await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_is_never_mistaken_for_a_node_that_is_down() {
+    // A node says no after the handshake and closes. When the client's
+    // request is already on its way, that answer is often lost, and the
+    // client sees only a broken connection. With several threads at
+    // work this happens every few tries, so it is tried many times.
+    let secrets = Secrets::new("tls-asked");
+    let dir = TempDir::new("tls-asked");
+    let server = secrets.start_node(&dir).await;
+    let addr = server.grpc_addr().to_string();
+    let good = Client::new(fast_tls([addr.clone()], secrets.client())).unwrap();
+    soon(good.create_topic("quotes")).await.unwrap();
+
+    let (cert, key) = TestCa::new("stranger").issue_pem(&["client.example"]);
+    let refused = TlsSettings::from_pem(cert, key, secrets.ca.pem()).unwrap();
+    for round in 0..200 {
+        // A new client each time, so each try starts a new connection.
+        let client = Client::new(fast_tls([addr.clone()], refused.clone())).unwrap();
+        let error = if round % 2 == 0 {
+            soon(client.status()).await.unwrap_err()
+        } else {
+            let write = soon(client.produce("quotes", records(&["x"]))).await;
+            write.unwrap_err()
+        };
+        assert!(matches!(error, Error::Tls { .. }), "try {round}: {error:?}");
+    }
+
+    // None of the writes was sent.
+    let batch = soon(good.fetch("quotes", Offset::ZERO, FetchOptions::default()))
+        .await
+        .unwrap();
+    assert!(batch.records.is_empty());
+    soon(server.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_node_that_stops_accepting_the_certificate_is_noticed() {
+    let secrets = Secrets::new("tls-changed");
+    let listen = free_addr().to_string();
+    let start = |dir: &TempDir, tls: TlsFlags| {
+        let mut config = server_config(dir.path(), &listen);
+        config.tls = tls;
+        Server::start(config)
+    };
+    let first_dir = TempDir::new("tls-changed");
+    let first = start(&first_dir, secrets.flags.clone()).await.unwrap();
+    let client = Client::new(fast_tls([listen.clone()], secrets.client())).unwrap();
+    soon(client.status()).await.unwrap();
+    soon(first.stop()).await.unwrap();
+
+    // The node comes back at the same address with the same certificate,
+    // but it now takes its clients from another authority.
+    let other = Secrets::new("tls-changed");
+    let mut flags = secrets.flags.clone();
+    flags.ca = other.flags.ca.clone();
+    let second_dir = TempDir::new("tls-changed");
+    let second = start(&second_dir, flags).await.unwrap();
+
+    let error = soon(client.status()).await.unwrap_err();
+    assert!(matches!(error, Error::Tls { .. }), "{error:?}");
+    // A write is not sent to it either.
+    let error = soon(client.produce("quotes", records(&["x"])))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Tls { .. }), "{error:?}");
+    soon(second.stop()).await.unwrap();
+}

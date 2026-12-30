@@ -1138,7 +1138,9 @@ dependencies = [
  "fl-proto",
  "fl-server",
  "fl-types",
+ "rustls 0.23.46",
  "tokio",
+ "tokio-rustls 0.26.6",
  "tokio-stream",
  "tonic",
 ]

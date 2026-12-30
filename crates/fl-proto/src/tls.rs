@@ -11,7 +11,10 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, ServerTlsConfig};
 
 /// One party's certificate and key, and the authority it trusts.
@@ -22,6 +25,8 @@ use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, ServerT
 pub struct TlsSettings {
     identity: Identity,
     ca: Certificate,
+    /// The same three, for a connection that is not made through tonic.
+    rustls: Arc<rustls::ClientConfig>,
 }
 
 impl TlsSettings {
@@ -49,6 +54,7 @@ impl TlsSettings {
         let settings = TlsSettings {
             identity: Identity::from_pem(cert, key),
             ca: Certificate::from_pem(ca),
+            rustls: Arc::new(rustls_client(cert, key, ca).map_err(|e| invalid(&e))?),
         };
         // Building a connector parses all three, so a damaged file is
         // reported here and not on the first connection. Nothing is
@@ -79,6 +85,14 @@ impl TlsSettings {
             .ca_certificate(self.ca.clone())
     }
 
+    /// The same as [`TlsSettings::client`], for a caller that opens a TLS
+    /// connection itself and not through tonic. `fl-client` does, to ask
+    /// a node whether it accepts this certificate. The connection offers
+    /// HTTP/2, as the gRPC ones do.
+    pub fn rustls_client(&self) -> Arc<rustls::ClientConfig> {
+        Arc::clone(&self.rustls)
+    }
+
     /// For the side that listens: present the certificate, and refuse any
     /// caller that has no certificate signed by the authority.
     ///
@@ -105,6 +119,31 @@ fn holds(pem: &[u8], label: &str) -> bool {
     let text = String::from_utf8_lossy(pem);
     text.lines()
         .any(|line| line.starts_with("-----BEGIN ") && line.trim_end().ends_with(label))
+}
+
+/// Builds the rustls settings of a connecting side from PEM text.
+fn rustls_client(cert: &[u8], key: &[u8], ca: &[u8]) -> Result<rustls::ClientConfig, String> {
+    let certs = |pem: &[u8]| {
+        CertificateDer::pem_slice_iter(pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in certs(ca)? {
+        roots.add(cert).map_err(|e| e.to_string())?;
+    }
+    let key = PrivateKeyDer::from_pem_slice(key).map_err(|e| e.to_string())?;
+    // The backend is named here, so this never depends on what the rest
+    // of the process chose.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certs(cert)?, key)
+        .map_err(|e| e.to_string())?;
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(config)
 }
 
 fn invalid(reason: &str) -> TlsError {
@@ -199,6 +238,15 @@ mod tests {
         // The right labels around bytes that are not a key.
         let damaged = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
         rejected(&cert, damaged, ca.pem());
+    }
+
+    #[test]
+    fn a_key_for_another_certificate_is_rejected() {
+        let ca = TestCa::new("test ca");
+        let (cert, _) = ca.issue_pem(&["127.0.0.1"]);
+        let (_, other_key) = ca.issue_pem(&["127.0.0.1"]);
+        let error = TlsSettings::from_pem(&cert, &other_key, ca.pem()).unwrap_err();
+        assert!(matches!(error, TlsError::Invalid(_)), "{error}");
     }
 
     #[test]

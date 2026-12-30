@@ -18,6 +18,8 @@ fl-types = { workspace = true }
 fl-proto = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 clap = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -19,6 +19,7 @@ use crate::types::{
     batch, Batch, FetchOptions, NodeStatus, Produced, ProducedOnce, Registration, StartAt,
     TopicCreated, TopicInfo,
 };
+use crate::verdict::{self, Verdict};
 
 /// How often an idle connection is pinged. Keeps long-lived subscriptions
 /// alive through NAT gateways and load balancers that drop quiet
@@ -41,6 +42,10 @@ enum Repeat {
 struct Node {
     url: String,
     channel: Channel,
+    /// True once the node is known to accept this client's certificate,
+    /// and from the start for a client that talks in the clear. See
+    /// [`verdict`].
+    accepted: bool,
 }
 
 struct Nodes {
@@ -78,7 +83,12 @@ impl Client {
             let url = normalize(endpoint, config.tls.is_some())?;
             if list.iter().all(|node| node.url != url) {
                 let channel = open_channel(&config, &url)?;
-                list.push(Node { url, channel });
+                let accepted = config.tls.is_none();
+                list.push(Node {
+                    url,
+                    channel,
+                    accepted,
+                });
             }
         }
         Ok(Client {
@@ -282,12 +292,20 @@ impl Client {
                 .list
                 .iter()
                 .find(|node| node.url == url)
-                .map(|node| node.channel.clone())
+                .map(|node| (node.channel.clone(), node.accepted))
         };
-        let channel = match known {
-            Some(channel) => channel,
-            None => open_channel(&self.inner.config, &url)?,
+        let (channel, accepted) = match known {
+            Some(known) => known,
+            None => (open_channel(&self.inner.config, &url)?, false),
         };
+        if !accepted {
+            if let Some(reason) = self.refusal(&url).await {
+                return Err(Error::Tls {
+                    endpoint: url,
+                    reason,
+                });
+            }
+        }
         let mut admin = AdminClient::new(channel);
         let call = admin.status(pb::StatusRequest {});
         let timeout = self.inner.config.request_timeout;
@@ -357,10 +375,25 @@ impl Client {
         // How many times TLS could not be set up with a node.
         let mut tls_failures = 0usize;
         loop {
-            let (url, channel) = self.current();
+            let (url, channel, accepted) = self.current();
             attempts += 1;
+            // A node is asked whether it accepts this client's
+            // certificate before anything is sent to it.
+            if !accepted {
+                if let Some(reason) = self.refusal(&url).await {
+                    match self.turned_away(url, reason, &mut tls_failures, attempts) {
+                        Some(error) => return Err(error),
+                        None => continue,
+                    }
+                }
+            }
             let status = match tokio::time::timeout(config.request_timeout, f(channel)).await {
-                Ok(Ok(value)) => return Ok((url, value)),
+                Ok(Ok(value)) => {
+                    if !accepted {
+                        self.set_accepted(&url, true);
+                    }
+                    return Ok((url, value));
+                }
                 Ok(Err(status)) => status,
                 Err(_) => timed_out(&url, config.request_timeout),
             };
@@ -368,19 +401,10 @@ impl Client {
             // Decide whether another try makes sense, and against whom.
             let mut wait = config.backoff(attempts);
             if let Some(reason) = self.tls_failure(&status) {
-                // The node never saw the request, so asking another one
-                // is safe even for a write. Waiting would change nothing,
-                // though: once as many nodes as the client knows have
-                // turned it away, the caller is told why.
-                self.rotate(&url);
-                tls_failures += 1;
-                if tls_failures >= self.nodes().list.len() || attempts > config.max_retries {
-                    return Err(Error::Tls {
-                        endpoint: url,
-                        reason,
-                    });
+                match self.turned_away(url, reason, &mut tls_failures, attempts) {
+                    Some(error) => return Err(error),
+                    None => continue,
                 }
-                continue;
             }
             if redirect::is_not_leader(&status) {
                 // The node did nothing with the request, so trying again
@@ -400,6 +424,12 @@ impl Client {
                 }
             } else if is_transient(status.code()) {
                 unreachable = Some(url.clone());
+                // The connection is gone, and the node may come back with
+                // other settings. It is asked again before the next
+                // request goes to it.
+                if config.tls.is_some() {
+                    self.set_accepted(&url, false);
+                }
                 self.rotate(&url);
                 // A write whose outcome is unknown is not sent twice
                 // unless the caller asked for that. A refused connection
@@ -435,10 +465,60 @@ impl Client {
         tls_failure(status)
     }
 
-    fn current(&self) -> (String, Channel) {
+    /// Asks the node at `url` whether it accepts this client's
+    /// certificate, and remembers a yes. Returns the reason if TLS cannot
+    /// be set up with it.
+    ///
+    /// `None` also means the node could not be asked. Then the call goes
+    /// ahead and shows what is wrong.
+    async fn refusal(&self, url: &str) -> Option<String> {
+        let config = &self.inner.config;
+        let tls = config.tls.as_ref()?;
+        match verdict::ask(tls, url, config.connect_timeout).await {
+            Verdict::Accepted => {
+                self.set_accepted(url, true);
+                None
+            }
+            Verdict::Refused(reason) => Some(reason),
+            Verdict::Unknown => None,
+        }
+    }
+
+    /// Notes that TLS could not be set up with the node at `url`, and
+    /// moves on to the next node.
+    ///
+    /// The node never saw the request, so asking another one is safe even
+    /// for a write. Waiting would change nothing, though. Once as many
+    /// nodes as the client knows have turned it away, or the tries have
+    /// run out, this returns the error to stop with.
+    fn turned_away(
+        &self,
+        url: String,
+        reason: String,
+        failures: &mut usize,
+        attempts: u32,
+    ) -> Option<Error> {
+        self.rotate(&url);
+        *failures += 1;
+        let spent =
+            *failures >= self.nodes().list.len() || attempts > self.inner.config.max_retries;
+        spent.then_some(Error::Tls {
+            endpoint: url,
+            reason,
+        })
+    }
+
+    fn set_accepted(&self, url: &str, accepted: bool) {
+        let mut nodes = self.nodes();
+        if let Some(node) = nodes.list.iter_mut().find(|node| node.url == url) {
+            node.accepted = accepted;
+        }
+    }
+
+    fn current(&self) -> (String, Channel, bool) {
         let nodes = self.nodes();
         let node = &nodes.list[nodes.current];
-        (node.url.clone(), node.channel.clone())
+        (node.url.clone(), node.channel.clone(), node.accepted)
     }
 
     /// Moves on to the next node, unless another task already moved away
@@ -464,7 +544,12 @@ impl Client {
         let Ok(channel) = open_channel(&self.inner.config, &url) else {
             return false;
         };
-        nodes.list.push(Node { url, channel });
+        let accepted = self.inner.config.tls.is_none();
+        nodes.list.push(Node {
+            url,
+            channel,
+            accepted,
+        });
         nodes.current = nodes.list.len() - 1;
         true
     }

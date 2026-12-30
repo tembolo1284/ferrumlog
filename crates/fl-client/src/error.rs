@@ -36,8 +36,8 @@ pub enum Error {
         /// The last failure.
         status: Status,
     },
-    /// TLS could not be set up with any node that was tried. Nothing
-    /// was sent, so a write that fails this way was not written.
+    /// TLS could not be set up with any node that was tried. No node
+    /// saw the request, so a write that fails this way was not written.
     ///
     /// The cause is a certificate, or TLS being on at one end only. It
     /// does not pass with time, so the call is not retried and sending
