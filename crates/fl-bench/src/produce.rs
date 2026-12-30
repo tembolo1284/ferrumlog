@@ -188,11 +188,15 @@ impl Worker {
 
 /// Takes one request from the shared budget. False when none are left.
 fn take_one(budget: &AtomicU64) -> bool {
-    budget
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-            left.checked_sub(1)
-        })
-        .is_ok()
+    let order = Ordering::Relaxed;
+    let mut left = budget.load(order);
+    while left > 0 {
+        match budget.compare_exchange_weak(left, left - 1, order, order) {
+            Ok(_) => return true,
+            Err(now) => left = now,
+        }
+    }
+    false
 }
 
 pub(crate) fn micros(elapsed: Duration) -> u64 {
