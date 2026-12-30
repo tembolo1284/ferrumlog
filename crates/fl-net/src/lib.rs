@@ -38,9 +38,12 @@
 //! [`Transport::start_tls`] sends over mutual TLS. The receiving side is
 //! a gRPC server, and whoever builds it turns TLS on there with
 //! [`fl_proto::TlsSettings::server`]. Both ends then refuse a party
-//! whose certificate the cluster's authority did not sign. Nothing here
-//! checks which member a caller is yet: any certificate the authority
-//! signed can speak Raft.
+//! whose certificate the cluster's authority did not sign.
+//!
+//! The authority also signs the certificates of clients, so on a TLS
+//! port add [`RaftService::with_members`]. The service then accepts a
+//! request only from the member it claims to come from, going by the
+//! host name in the caller's certificate.
 
 mod peers;
 mod service;

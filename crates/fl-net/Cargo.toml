@@ -17,6 +17,8 @@ fl-proto = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
+rustls-webpki = { workspace = true }
+rustls-pki-types = { workspace = true }
 
 [dev-dependencies]
 fl-proto = { workspace = true, features = ["testutil"] }

@@ -65,6 +65,22 @@ impl PeerMap {
         self.addrs.get(&id).map(String::as_str)
     }
 
+    /// The host part of the address of `id`, if it is a member.
+    ///
+    /// This is the name a TLS certificate for that node has to carry.
+    ///
+    /// ```
+    /// use fl_net::PeerMap;
+    /// use fl_types::NodeId;
+    ///
+    /// let peers = PeerMap::parse(["1=node-1.internal:7001", "2=[::1]:7001"]).unwrap();
+    /// assert_eq!(peers.host(NodeId::new(1)), Some("node-1.internal"));
+    /// assert_eq!(peers.host(NodeId::new(2)), Some("::1"));
+    /// ```
+    pub fn host(&self, id: NodeId) -> Option<&str> {
+        self.addr(id).map(host_of)
+    }
+
     /// True if `id` is a member.
     pub fn contains(&self, id: NodeId) -> bool {
         self.addrs.contains_key(&id)
@@ -91,11 +107,27 @@ impl PeerMap {
     }
 }
 
+/// The host in `addr`: without a scheme, a port, or a path, and without
+/// the brackets around an IPv6 address.
+fn host_of(addr: &str) -> &str {
+    let rest = addr.split_once("://").map_or(addr, |(_, rest)| rest);
+    let rest = rest.split('/').next().unwrap_or(rest);
+    if let Some(bracketed) = rest.strip_prefix('[') {
+        return bracketed.split(']').next().unwrap_or(bracketed);
+    }
+    match rest.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => rest,
+    }
+}
+
 /// A peer list that cannot be used.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum PeerError {
     /// An entry is not of the form `id=host:port`.
     Malformed(String),
+    /// The host of an address is not a name a certificate can carry.
+    NoHost(String),
     /// The same node id appears twice.
     Duplicate(NodeId),
     /// The list has no entries.
@@ -107,6 +139,12 @@ impl fmt::Display for PeerError {
         match self {
             PeerError::Malformed(entry) => {
                 write!(f, "peer {entry:?} is not of the form id=host:port")
+            }
+            PeerError::NoHost(addr) => {
+                write!(
+                    f,
+                    "peer address {addr:?} has no host a certificate can name"
+                )
             }
             PeerError::Duplicate(id) => write!(f, "node {id} is listed twice"),
             PeerError::Empty => f.write_str("the peer list is empty"),
@@ -146,6 +184,20 @@ mod tests {
         );
         assert_eq!(PeerMap::parse([""; 0]), Err(PeerError::Empty));
         assert!(PeerError::Empty.to_string().contains("empty"));
+    }
+
+    #[test]
+    fn the_host_is_the_address_without_its_wrapping() {
+        assert_eq!(host_of("a:7001"), "a");
+        assert_eq!(host_of("10.0.0.1:7001"), "10.0.0.1");
+        assert_eq!(host_of("node-1.internal"), "node-1.internal");
+        assert_eq!(host_of("[::1]:7001"), "::1");
+        assert_eq!(host_of("https://node-1.internal:7001"), "node-1.internal");
+        assert_eq!(host_of("http://[fd00::2]:7001/"), "fd00::2");
+        assert_eq!(host_of("http://a:7001/path"), "a");
+        let peers = PeerMap::parse(["1=a:7001"]).unwrap();
+        assert_eq!(peers.host(NodeId::new(1)), Some("a"));
+        assert_eq!(peers.host(NodeId::new(2)), None);
     }
 
     #[test]

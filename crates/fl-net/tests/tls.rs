@@ -3,7 +3,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fl_net::{wire, PeerMap, RaftService, ReplySink, RequestSink, Transport, TransportOptions};
+use fl_net::{
+    wire, PeerError, PeerMap, RaftService, ReplySink, RequestSink, Transport, TransportOptions,
+};
 use fl_proto::testutil::TestCa;
 use fl_proto::{RaftClient, RaftServer, TlsSettings};
 use fl_raft::{Body, Config, HardState, MemLog, Message, Node};
@@ -12,6 +14,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+use tonic::Code;
 
 /// Every certificate here is for this host. The tests connect by
 /// address, so the address is what a certificate has to name.
@@ -25,7 +28,13 @@ fn n(id: u64) -> NodeId {
 /// address. With `tls`, the port speaks only TLS and wants a certificate
 /// from every caller.
 async fn serve(tls: Option<&TlsSettings>) -> String {
-    let voters = PeerMap::parse(["1=unused", "2=unused"])
+    serve_checked(tls, None).await
+}
+
+/// The same, and with `members` the service checks which member is
+/// calling.
+async fn serve_checked(tls: Option<&TlsSettings>, members: Option<&PeerMap>) -> String {
+    let voters = PeerMap::parse(["1=unused", "2=unused", "3=unused"])
         .unwrap()
         .membership();
     let node = Node::new(
@@ -45,6 +54,11 @@ async fn serve(tls: Option<&TlsSettings>) -> String {
         true
     });
 
+    let mut service = RaftService::new(n(2), sink);
+    if let Some(members) = members {
+        service = service.with_members(members).unwrap();
+    }
+
     let listener = TcpListener::bind((HOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let mut server = tonic::transport::Server::builder();
@@ -53,7 +67,7 @@ async fn serve(tls: Option<&TlsSettings>) -> String {
     }
     tokio::spawn(
         server
-            .add_service(RaftServer::new(RaftService::new(n(2), sink)))
+            .add_service(RaftServer::new(service))
             .serve_with_incoming(TcpIncoming::from(listener)),
     );
     addr
@@ -83,8 +97,13 @@ fn transport(
 }
 
 fn vote() -> Message {
+    vote_from(1)
+}
+
+/// A vote request that says it comes from node `from`.
+fn vote_from(from: u64) -> Message {
     Message {
-        from: n(1),
+        from: n(from),
         to: n(2),
         term: Term::new(1),
         body: Body::RequestVote {
@@ -109,14 +128,24 @@ async fn answered(transport: &Transport, received: &mut mpsc::UnboundedReceiver<
 /// Calls node 2 directly, without the transport, so the test sees the
 /// error the transport would swallow.
 async fn call(addr: &str, tls: ClientTlsConfig) -> Result<(), tonic::Status> {
-    let channel = Endpoint::from_shared(format!("https://{addr}"))
-        .unwrap()
-        .tls_config(tls)
-        .unwrap()
+    call_as(addr, Some(tls), 1).await
+}
+
+/// The same, saying the request comes from node `from`. Without `tls`
+/// the call is made in the clear.
+async fn call_as(addr: &str, tls: Option<ClientTlsConfig>, from: u64) -> Result<(), tonic::Status> {
+    let endpoint = match tls {
+        Some(tls) => Endpoint::from_shared(format!("https://{addr}"))
+            .unwrap()
+            .tls_config(tls)
+            .unwrap(),
+        None => Endpoint::from_shared(format!("http://{addr}")).unwrap(),
+    };
+    let channel = endpoint
         .connect_timeout(Duration::from_millis(300))
         .timeout(Duration::from_secs(2))
         .connect_lazy();
-    let Some(wire::Request::Vote(request)) = wire::request(vote()) else {
+    let Some(wire::Request::Vote(request)) = wire::request(vote_from(from)) else {
         panic!("a vote request travels as a request");
     };
     RaftClient::new(channel)
@@ -191,4 +220,71 @@ async fn tls_and_plain_text_do_not_mix() {
     assert!(!answered(&tls, &mut received).await);
     let (plain, mut received) = transport(&addr, None);
     assert!(answered(&plain, &mut received).await);
+}
+
+/// The cluster as node 2 sees it. Nothing connects to these names. They
+/// are what a caller's certificate is checked against.
+fn members() -> PeerMap {
+    PeerMap::parse([
+        "1=one.example:7001",
+        "2=two.example:7001",
+        "3=three.example:7001",
+    ])
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_member_is_known_by_its_certificate() {
+    let ca = TestCa::new("cluster");
+    let addr = serve_checked(Some(&ca.issue(&[HOST])), Some(&members())).await;
+
+    let one = ca.issue(&["one.example"]);
+    call_as(&addr, Some(one.client()), 1).await.unwrap();
+
+    // The same through the transport, which sends as node 1.
+    let (sender, mut received) = transport(&addr, Some(one));
+    assert!(answered(&sender, &mut received).await);
+}
+
+#[tokio::test]
+async fn a_certificate_speaks_only_for_its_own_member() {
+    let ca = TestCa::new("cluster");
+    let addr = serve_checked(Some(&ca.issue(&[HOST])), Some(&members())).await;
+    let refused = |result: Result<(), tonic::Status>| {
+        assert_eq!(result.unwrap_err().code(), Code::PermissionDenied);
+    };
+
+    // Node 3 can speak as node 3, and not as node 1.
+    let three = ca.issue(&["three.example"]).client();
+    call_as(&addr, Some(three.clone()), 3).await.unwrap();
+    refused(call_as(&addr, Some(three.clone()), 1).await);
+
+    // Nobody can speak as a node the cluster does not have.
+    refused(call_as(&addr, Some(three), 9).await);
+
+    // The authority signed this one too, but for a client.
+    let client = ca.issue(&["client.example"]).client();
+    for member in [1, 2, 3] {
+        refused(call_as(&addr, Some(client.clone()), member).await);
+    }
+
+    // Through the transport the refusal shows as silence.
+    let (sender, mut received) = transport(&addr, Some(ca.issue(&["client.example"])));
+    assert!(!answered(&sender, &mut received).await);
+}
+
+#[tokio::test]
+async fn a_checking_service_without_tls_refuses_everyone() {
+    // Nothing should be set up this way. If it is, nobody gets in.
+    let addr = serve_checked(None, Some(&members())).await;
+    let status = call_as(&addr, None, 1).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unauthenticated);
+}
+
+#[test]
+fn an_address_without_a_host_cannot_be_checked() {
+    let sink: RequestSink = Arc::new(|_, _| true);
+    let peers = PeerMap::parse(["1=:7001"]).unwrap();
+    let service = RaftService::new(n(1), sink).with_members(&peers);
+    assert!(matches!(service, Err(PeerError::NoHost(addr)) if addr == ":7001"));
 }
