@@ -111,16 +111,19 @@ and catches up.
   it is sent and whichever node it reaches. That holds across a leader
   change and across a restart of every node. See
   [Writing each batch once](#writing-each-batch-once).
+- **With TLS on, the gRPC port takes only mutual TLS.** A node started
+  with the three TLS flags turns away every caller that does not hold a
+  certificate its authority signed, and takes Raft messages only from a
+  certificate that names the host of the member it claims to be. See
+  [TLS](#tls).
 
 What it does not do yet:
 
-- **TLS is off unless you turn it on, and there are no permissions.** A
-  node started with `--tls-cert`, `--tls-key` and `--tls-ca` accepts
-  only mutual TLS, from clients and from its peers. `fl`, `fl-bench` and
-  `fl-tier` take the same three flags. Any certificate the cluster's
-  authority signed can then read and write every topic. Without the
-  flags there is no TLS and no authentication. The defaults bind to
-  loopback. Do not expose the ports to the internet.
+- **TLS is off unless you turn it on, and there are no permissions.**
+  With [TLS](#tls) on, any certificate the cluster's authority signed
+  can read and write every topic. Without it there is no encryption and
+  no authentication. The defaults bind to loopback. Do not expose the
+  ports to the internet.
 - **Only a producer's writes are safe to send again.** A plain write that
   fails with "outcome unknown", for example because the leader changed
   under it, may or may not have been committed. The client library does
@@ -257,7 +260,7 @@ sent them, and that what a producer was told is true.
 |--------------|-------------------------------------------------------------------|---------|
 | `fl-types`   | Ids, records, log entries, membership. No dependencies.           | done    |
 | `fl-storage` | Segmented log, index files, fsync, crash recovery, hard state.    | done    |
-| `fl-proto`   | Protobuf definitions and generated gRPC code.                     | done    |
+| `fl-proto`   | Protobuf definitions, generated gRPC code, TLS settings.          | done    |
 | `fl-broker`  | The state machine: topics, offsets, produce, fetch.               | done    |
 | `fl-server`  | The node binary: gRPC services, the Raft thread, metrics.         | done    |
 | `fl-client`  | Client library: failover, leader redirects, resumable streams.    | done    |
@@ -303,6 +306,9 @@ Every flag can also be set with an environment variable.
 | `--segment-bytes`    | `FERRUMLOG_SEGMENT_BYTES`    | `67108864`       | Segment size before a new one starts            |
 | `--max-commit-batch` | `FERRUMLOG_MAX_COMMIT_BATCH` | `256`            | Most writes committed with one fsync            |
 | `--unsafe-no-fsync`  | `FERRUMLOG_UNSAFE_NO_FSYNC`  | off              | Skip fsync. Benchmarks only. Can lose data.     |
+| `--tls-cert`         | `FERRUMLOG_TLS_CERT`         | none             | This node's certificate, PEM. See [TLS](#tls).  |
+| `--tls-key`          | `FERRUMLOG_TLS_KEY`          | none             | The private key of that certificate, PEM        |
+| `--tls-ca`           | `FERRUMLOG_TLS_CA`           | none             | The authority that signs every node and client  |
 
 Set `RUST_LOG=debug` for more logging. The node stops cleanly on Ctrl-C or
 SIGTERM: it finishes requests in flight, commits queued writes, and exits
@@ -343,6 +349,84 @@ node is serving and 503 once it is shutting down.
 
 Dividing `ferrumlog_produce_requests_total` by `ferrumlog_commits_total`
 gives the average number of writes that shared an fsync.
+
+## TLS
+
+A node started with `--tls-cert`, `--tls-key` and `--tls-ca` takes only
+mutual TLS on its gRPC port, from clients and from the other nodes. Every
+caller must hold a certificate signed by the authority in `--tls-ca`. The
+three flags go together. Every node and every client of a cluster uses
+them, or none does: plain text and TLS do not mix.
+
+One private authority signs every certificate. A node's certificate must
+name the host in that node's `--peers` entry, because the other nodes
+check it. With OpenSSL 3:
+
+```bash
+mkdir -p ~/ferrumlog-certs && cd ~/ferrumlog-certs
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -days 365 -subj "/CN=ferrumlog-ca" -keyout ca.key -out ca.pem
+
+issue() {    # issue <file name> <name in the certificate>
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -subj "/CN=$1" -addext "subjectAltName=$2" \
+        -addext "extendedKeyUsage=serverAuth,clientAuth" \
+        -keyout "$1.key" -out "$1.csr"
+    openssl x509 -req -in "$1.csr" -CA ca.pem -CAkey ca.key \
+        -CAcreateserial -copy_extensions copy -days 365 -out "$1.pem"
+}
+issue node IP:127.0.0.1       # on real hosts: DNS:node1.example.com
+issue desk DNS:desk.client    # one for each client
+```
+
+The laptop cluster with TLS on:
+
+```bash
+export FERRUMLOG_TLS_CA=$HOME/ferrumlog-certs/ca.pem
+export FERRUMLOG_TLS_CERT=$HOME/ferrumlog-certs/node.pem
+export FERRUMLOG_TLS_KEY=$HOME/ferrumlog-certs/node.key
+./build.sh cluster
+```
+
+In a second terminal, `fl` with the client's certificate:
+
+```bash
+export FERRUMLOG_ENDPOINTS=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003
+export FERRUMLOG_TLS_CA=$HOME/ferrumlog-certs/ca.pem
+export FERRUMLOG_TLS_CERT=$HOME/ferrumlog-certs/desk.pem
+export FERRUMLOG_TLS_KEY=$HOME/ferrumlog-certs/desk.key
+fl status                 # the endpoints now start with https://
+```
+
+`fl`, `fl-bench` and `fl-tier archive` take the same three flags and
+variables. A client whose certificate the cluster refuses is told so at
+once, before anything is sent:
+
+```text
+$ fl produce quotes hello
+error: TLS could not be set up with https://127.0.0.1:7003: received fatal alert: UnknownCA
+```
+
+A client with no TLS settings cannot tell why it fails. To it, every node
+looks unreachable.
+
+What to know:
+
+- **Keep node and client names apart.** A node takes Raft messages only
+  from a certificate that names the host of the member it claims to be.
+  A client's certificate must not name a node's host. Members that share
+  a host, like the laptop cluster on `127.0.0.1`, cannot be told apart
+  this way.
+- **There are no permissions.** Any certificate the authority signed can
+  read and write every topic.
+- **The metrics port stays plain HTTP.** `/metrics` and `/healthz` have
+  no TLS and no authentication. Keep that port private.
+- **Certificates are read at startup.** Restart a node to give it a new
+  one.
+- **Guard the keys.** `ca.key` signs new identities, so keep it off the
+  nodes. In the Docker image, mount the three files, set the three
+  variables, and make the node's key readable by uid 10001.
 
 ## Docker
 
@@ -390,7 +474,8 @@ fl status                               show every node
 `fl` reads the node addresses from `--endpoints` or from
 `FERRUMLOG_ENDPOINTS`, as a comma-separated list. Output from `consume` is
 offset, key, and value separated by tabs, with `-` for a record that has no
-key.
+key. For a cluster with [TLS](#tls) on, add `--tls-cert`, `--tls-key` and
+`--tls-ca`, or set the `FERRUMLOG_TLS_*` variables.
 
 To write records once however often the command is run, register a
 producer and pass on what it prints:
@@ -455,6 +540,26 @@ async fn audit(client: &Client) -> Result<ProducedOnce, Error> {
 }
 ```
 
+For a cluster with [TLS](#tls) on, give the config the client's
+certificate before connecting:
+
+```rust
+use fl_client::{ClientConfig, TlsSettings};
+
+fn config() -> Result<ClientConfig, fl_client::TlsError> {
+    let mut config = ClientConfig::new(["node1.example.com:7001"]);
+    config.tls = Some(TlsSettings::load(
+        "desk.pem".as_ref(),
+        "desk.key".as_ref(),
+        "ca.pem".as_ref(),
+    )?);
+    Ok(config)
+}
+```
+
+A refused certificate comes back as `Error::Tls`. Sending again does not
+help until the certificate is fixed.
+
 ## Development
 
 ```bash
@@ -492,6 +597,6 @@ build.sh             build, check, run, demo, cluster, sim, bench
 - [ ] Published throughput and latency numbers from real machines
 - [x] Archiving sealed segments to S3, with verified restore
 - [ ] True tiering: dropping local segments that are in S3
-- [ ] TLS and authentication
+- [x] TLS and authentication
 - [x] Idempotent producer, so retried writes cannot duplicate
 
