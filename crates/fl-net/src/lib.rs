@@ -30,9 +30,17 @@
 //!
 //! # Security
 //!
-//! There is no TLS and no authentication. Any process that can reach the
-//! port can speak the Raft protocol to a node. Keep the port closed to
-//! everything but the other members of the cluster.
+//! [`Transport::start`] sends in the clear, with no authentication. Any
+//! process that can reach a node's port can then speak the Raft protocol
+//! to it, so keep the port closed to everything but the other members of
+//! the cluster.
+//!
+//! [`Transport::start_tls`] sends over mutual TLS. The receiving side is
+//! a gRPC server, and whoever builds it turns TLS on there with
+//! [`fl_proto::TlsSettings::server`]. Both ends then refuse a party
+//! whose certificate the cluster's authority did not sign. Nothing here
+//! checks which member a caller is yet: any certificate the authority
+//! signed can speak Raft.
 
 mod peers;
 mod service;

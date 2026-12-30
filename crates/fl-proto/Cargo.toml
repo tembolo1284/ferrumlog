@@ -10,9 +10,14 @@ build = "build.rs"
 [lints]
 workspace = true
 
+[features]
+# Adds `testutil`, which makes throwaway certificates for tests.
+testutil = ["dep:rcgen"]
+
 [dependencies]
 fl-types = { workspace = true }
-tonic = { workspace = true }
+tonic = { workspace = true, features = ["tls-ring"] }
+rcgen = { workspace = true, optional = true }
 tonic-prost = { workspace = true }
 prost = { workspace = true }
 

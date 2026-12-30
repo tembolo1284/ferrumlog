@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use fl_proto::RaftClient;
+use fl_proto::{RaftClient, TlsSettings};
 use fl_raft::Message;
 use fl_types::NodeId;
 use tokio::sync::mpsc;
@@ -64,6 +64,32 @@ impl Transport {
     /// Must be called from inside a tokio runtime. No connection is opened
     /// until there is something to send.
     pub fn start(me: NodeId, peers: &PeerMap, options: TransportOptions, sink: ReplySink) -> Self {
+        Transport::start_links(me, peers, options, None, sink)
+    }
+
+    /// The same as [`Transport::start`], over mutual TLS.
+    ///
+    /// This node presents the certificate in `tls` to every peer. It
+    /// talks to a peer only if the peer's certificate is signed by the
+    /// same authority and names the host in the peer's address. A peer
+    /// address that asks for plain `http://` is never used.
+    pub fn start_tls(
+        me: NodeId,
+        peers: &PeerMap,
+        options: TransportOptions,
+        tls: TlsSettings,
+        sink: ReplySink,
+    ) -> Self {
+        Transport::start_links(me, peers, options, Some(tls), sink)
+    }
+
+    fn start_links(
+        me: NodeId,
+        peers: &PeerMap,
+        options: TransportOptions,
+        tls: Option<TlsSettings>,
+        sink: ReplySink,
+    ) -> Self {
         let mut queues = BTreeMap::new();
         let mut tasks = Vec::new();
         for (peer, addr) in peers.iter() {
@@ -77,6 +103,7 @@ impl Transport {
                 peer,
                 addr: addr.to_owned(),
                 options,
+                tls: tls.clone(),
                 sink: Arc::clone(&sink),
             };
             tasks.push(tokio::spawn(link.run(messages)));
@@ -122,6 +149,7 @@ struct Link {
     peer: NodeId,
     addr: String,
     options: TransportOptions,
+    tls: Option<TlsSettings>,
     sink: ReplySink,
 }
 
@@ -169,24 +197,45 @@ impl Link {
     /// A lazily connected channel. Connecting happens on the first
     /// request, and again after any failure.
     fn channel(&self) -> Option<Channel> {
+        let scheme = if self.tls.is_some() { "https" } else { "http" };
         let url = if self.addr.contains("://") {
             self.addr.clone()
         } else {
-            format!("http://{}", self.addr)
+            format!("{scheme}://{}", self.addr)
         };
-        match Endpoint::from_shared(url) {
-            Ok(endpoint) => Some(
-                endpoint
-                    .connect_timeout(self.options.connect_timeout)
-                    .timeout(self.options.request_timeout)
-                    .tcp_nodelay(true)
-                    .connect_lazy(),
-            ),
-            Err(e) => {
-                warn!(peer = %self.peer, addr = %self.addr, error = %e, "unusable peer address");
-                None
-            }
+        let unusable = |error: &dyn std::fmt::Display| {
+            warn!(peer = %self.peer, addr = %self.addr, %error, "unusable peer address");
+        };
+        // With TLS on, nothing may go out in the clear, whatever the
+        // address says.
+        if self.tls.is_some() && !url.starts_with("https://") {
+            unusable(&"TLS is on and the address is not https");
+            return None;
         }
+        let endpoint = match Endpoint::from_shared(url) {
+            Ok(endpoint) => endpoint,
+            Err(e) => {
+                unusable(&e);
+                return None;
+            }
+        };
+        let endpoint = match &self.tls {
+            Some(tls) => match endpoint.tls_config(tls.client()) {
+                Ok(endpoint) => endpoint,
+                Err(e) => {
+                    unusable(&e);
+                    return None;
+                }
+            },
+            None => endpoint,
+        };
+        Some(
+            endpoint
+                .connect_timeout(self.options.connect_timeout)
+                .timeout(self.options.request_timeout)
+                .tcp_nodelay(true)
+                .connect_lazy(),
+        )
     }
 
     fn failed(&self, status: &Status, healthy: &mut bool) {

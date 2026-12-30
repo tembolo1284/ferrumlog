@@ -16,6 +16,8 @@
 //!   gRPC metadata.
 //! * [`producer_error`] carries the reason a producer was refused, the
 //!   same way.
+//! * [`tls`] loads the certificate, key, and authority that a party
+//!   needs for mutual TLS.
 //!
 //! Nothing here opens a socket. Transport setup belongs to `fl-net`,
 //! `fl-server`, and `fl-client`.
@@ -29,9 +31,13 @@ pub mod pb {
 mod convert;
 pub mod producer_error;
 pub mod redirect;
+#[cfg(feature = "testutil")]
+pub mod testutil;
+pub mod tls;
 
 pub use convert::ConvertError;
 pub use producer_error::ProducerError;
+pub use tls::{TlsError, TlsSettings};
 
 pub use pb::admin_client::AdminClient;
 pub use pb::admin_server::{Admin, AdminServer};

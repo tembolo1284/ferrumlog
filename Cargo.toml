@@ -26,6 +26,8 @@ tonic-prost = "0.14"
 prost = "0.14"
 tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
+# Makes throwaway certificates for the TLS tests. Never part of a release build.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
 tokio-stream = { version = "0.1", features = ["net"] }
