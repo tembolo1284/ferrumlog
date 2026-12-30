@@ -8,7 +8,8 @@ use std::time::Duration;
 use clap::Parser;
 use fl_cli::{run, Cli};
 use fl_client::{Client, ClientConfig};
-use fl_server::{Config, Server};
+use fl_proto::testutil::TestCa;
+use fl_server::{Config, Server, TlsFlags};
 
 /// A scratch directory that is deleted when dropped.
 struct TempDir(PathBuf);
@@ -36,6 +37,10 @@ impl Drop for TempDir {
 }
 
 async fn start_server(dir: &TempDir) -> Server {
+    start_server_with(dir, TlsFlags::default()).await
+}
+
+async fn start_server_with(dir: &TempDir, tls: TlsFlags) -> Server {
     let config = Config {
         node_id: 1,
         data_dir: dir.path().to_path_buf(),
@@ -48,7 +53,7 @@ async fn start_server(dir: &TempDir) -> Server {
         unsafe_no_fsync: false,
         peers: Vec::new(),
         tick_ms: 20,
-        tls: Default::default(),
+        tls,
     };
     Server::start(config).await.unwrap()
 }
@@ -83,6 +88,7 @@ async fn fl(endpoint: &str, args: &[&str], stdin: &str) -> (String, Option<Strin
     let mut config = ClientConfig::new(cli.endpoints);
     config.max_retries = 2;
     config.backoff_base = Duration::from_millis(10);
+    config.tls = cli.tls.load().unwrap();
     let client = Client::new(config).unwrap();
 
     let mut lines = stdin.lines().map(|line| Ok(line.to_owned()));
@@ -447,4 +453,66 @@ async fn failures_are_reported_as_errors() {
         error.unwrap().contains("no node could complete the call"),
         "unexpected message"
     );
+}
+
+#[tokio::test]
+async fn a_session_over_tls() {
+    // One authority signs the node's certificate and the client's.
+    let files = TempDir::new("tls-files");
+    let ca = TestCa::new("cluster");
+    let write = |name: &str, text: &str| {
+        let path = files.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let (cert, key) = ca.issue_pem(&["127.0.0.1"]);
+    let node_files = TlsFlags {
+        cert: Some(write("node.pem", &cert)),
+        key: Some(write("node.key", &key)),
+        ca: Some(write("ca.pem", ca.pem())),
+    };
+    let (cert, key) = ca.issue_pem(&["client.example"]);
+    let (cert, key) = (write("me.pem", &cert), write("me.key", &key));
+    let ca_file = files.path().join("ca.pem");
+
+    let dir = TempDir::new("tls");
+    let server = start_server_with(&dir, node_files).await;
+    let node = server.grpc_addr().to_string();
+    let flags = [
+        "--tls-cert",
+        cert.to_str().unwrap(),
+        "--tls-key",
+        key.to_str().unwrap(),
+        "--tls-ca",
+        ca_file.to_str().unwrap(),
+    ];
+    let with_flags = |args: &[&str]| -> Vec<String> {
+        let all = args.iter().chain(flags.iter());
+        all.map(|arg| (*arg).to_owned()).collect()
+    };
+    let tls = |args: &[&str]| {
+        let args = with_flags(args);
+        let node = node.clone();
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            ok(&node, &args).await
+        }
+    };
+
+    assert_eq!(
+        tls(&["create-topic", "quotes"]).await,
+        "created topic quotes (id 1)\n"
+    );
+    assert_eq!(
+        tls(&["produce", "quotes", "a", "b"]).await,
+        "wrote 2 records to quotes, offsets 0 to 1\n"
+    );
+    assert_eq!(tls(&["consume", "quotes"]).await, "0\t-\ta\n1\t-\tb\n");
+    let status = tls(&["status"]).await;
+    assert!(status.contains(&format!("https://{node}")), "{status}");
+
+    // Without the flags the same node cannot be talked to.
+    let (_, error) = fl(&node, &["topics"], "").await;
+    assert!(error.is_some());
+    soon(server.stop()).await.unwrap();
 }

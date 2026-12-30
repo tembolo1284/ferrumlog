@@ -15,9 +15,10 @@ path = "src/main.rs"
 
 [dependencies]
 fl-types = { workspace = true }
-fl-client = { workspace = true }
+fl-client = { workspace = true, features = ["flags"] }
 tokio = { workspace = true }
 clap = { workspace = true }
 
 [dev-dependencies]
+fl-proto = { workspace = true, features = ["testutil"] }
 fl-server = { workspace = true }

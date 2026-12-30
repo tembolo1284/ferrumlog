@@ -114,12 +114,13 @@ and catches up.
 
 What it does not do yet:
 
-- **TLS is not in the command line tools yet.** A node started with
-  `--tls-cert`, `--tls-key` and `--tls-ca` accepts only mutual TLS, from
-  clients and from its peers, and the client library can connect to it.
-  `fl`, `fl-bench` and `fl-tier` cannot yet. Without the flags there is
-  no TLS and no authentication. The defaults bind to loopback. Do not
-  expose the ports to the internet.
+- **TLS is off unless you turn it on, and there are no permissions.** A
+  node started with `--tls-cert`, `--tls-key` and `--tls-ca` accepts
+  only mutual TLS, from clients and from its peers. `fl`, `fl-bench` and
+  `fl-tier` take the same three flags. Any certificate the cluster's
+  authority signed can then read and write every topic. Without the
+  flags there is no TLS and no authentication. The defaults bind to
+  loopback. Do not expose the ports to the internet.
 - **Only a producer's writes are safe to send again.** A plain write that
   fails with "outcome unknown", for example because the leader changed
   under it, may or may not have been committed. The client library does

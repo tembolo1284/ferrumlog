@@ -1104,6 +1104,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "fl-client",
+ "fl-proto",
  "fl-server",
  "fl-types",
  "tokio",
@@ -1123,6 +1124,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "fl-client",
+ "fl-proto",
  "fl-server",
  "fl-types",
  "tokio",
@@ -1132,6 +1134,7 @@ dependencies = [
 name = "fl-client"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "fl-proto",
  "fl-server",
  "fl-types",

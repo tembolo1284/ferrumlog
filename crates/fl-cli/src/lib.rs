@@ -22,6 +22,13 @@
 //! fl init-producer planck-audit
 //! fl produce audit "fill 1" --producer-id 1 --epoch 1 --sequence 0
 //! ```
+//!
+//! A cluster that was started with TLS needs three more flags on every
+//! command, or the `FERRUMLOG_TLS_*` variables set once:
+//!
+//! ```text
+//! fl --tls-cert me.pem --tls-key me.key --tls-ca ca.pem status
+//! ```
 
 mod args;
 mod commands;

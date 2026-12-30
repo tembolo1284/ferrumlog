@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use fl_client::{Client, ClientConfig};
+use fl_client::{Client, ClientConfig, TlsFlags};
 use fl_tier::{archive, restore, verify, Error, Manifest, Store};
 
 /// Archives a ferrumlog node's sealed log segments to a directory or an
@@ -34,6 +34,9 @@ enum Command {
         /// it, one pass is made.
         #[arg(long)]
         every: Option<u64>,
+        /// The TLS files, for a node that was started with TLS.
+        #[command(flatten)]
+        tls: TlsFlags,
     },
     /// Show what an archive holds.
     List {
@@ -78,9 +81,12 @@ async fn run(command: Command) -> Result<(), AnyError> {
             endpoint,
             dest,
             every,
+            tls,
         } => {
             let store = Store::open(&dest).await?;
-            let client = Client::new(ClientConfig::new([endpoint.clone()]))?;
+            let mut config = ClientConfig::new([endpoint.clone()]);
+            config.tls = tls.load()?;
+            let client = Client::new(config)?;
             let Some(every) = every else {
                 return pass(&client, &endpoint, &data_dir, &store).await;
             };
@@ -171,4 +177,37 @@ async fn pass(
         },
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_takes_the_tls_flags() {
+        let line = [
+            "fl-tier",
+            "archive",
+            "--dest",
+            "/tmp/archive",
+            "--tls-cert",
+            "me.pem",
+            "--tls-key",
+            "me.key",
+            "--tls-ca",
+            "ca.pem",
+        ];
+        let Command::Archive { tls, .. } = Cli::parse_from(line).command else {
+            panic!("expected archive");
+        };
+        assert_eq!(tls.ca.as_deref(), Some("ca.pem".as_ref()));
+        // The files do not exist, and the error says which one.
+        let error = tls.load().unwrap_err().to_string();
+        assert!(error.contains("me.pem"), "{error}");
+
+        let Command::Archive { tls, .. } = Cli::parse_from(&line[..4]).command else {
+            panic!("expected archive");
+        };
+        assert!(tls.load().unwrap().is_none());
+    }
 }

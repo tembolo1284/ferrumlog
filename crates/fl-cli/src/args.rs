@@ -1,6 +1,7 @@
 //! Command-line arguments.
 
 use clap::{Args, Parser, Subcommand};
+use fl_client::TlsFlags;
 use fl_types::{ProducerEpoch, ProducerId, ProducerStamp, Sequence};
 
 /// The parsed command line.
@@ -26,6 +27,10 @@ pub struct Cli {
     /// Seconds to wait for a reply before giving up on a node.
     #[arg(long, global = true, default_value_t = 10)]
     pub timeout: u64,
+
+    /// The TLS files, for a cluster that was started with TLS.
+    #[command(flatten)]
+    pub tls: TlsFlags,
 
     /// What to do.
     #[command(subcommand)]
@@ -238,6 +243,38 @@ mod tests {
             })
         );
         assert_eq!(Stamp::default().first(), None);
+    }
+
+    #[test]
+    fn the_tls_flags_go_anywhere_on_the_line() {
+        let files = [
+            "--tls-cert",
+            "me.pem",
+            "--tls-key",
+            "me.key",
+            "--tls-ca",
+            "ca.pem",
+        ];
+        let before: Vec<&str> = files.iter().copied().chain(["status"]).collect();
+        let after: Vec<&str> = ["status"].into_iter().chain(files).collect();
+        for args in [before, after] {
+            let cli = parse(&args);
+            assert_eq!(cli.tls.cert.as_deref(), Some("me.pem".as_ref()));
+            assert_eq!(cli.tls.key.as_deref(), Some("me.key".as_ref()));
+            assert_eq!(cli.tls.ca.as_deref(), Some("ca.pem".as_ref()));
+            // The files do not exist, and the error says which one.
+            let error = cli.tls.load().unwrap_err().to_string();
+            assert!(error.contains("me.pem"), "{error}");
+        }
+
+        // Without them, TLS is off.
+        assert!(parse(&["status"]).tls.load().unwrap().is_none());
+
+        // Some of the three is a mistake, and it is caught before
+        // anything is sent.
+        let cli = parse(&["status", "--tls-ca", "ca.pem"]);
+        let error = cli.tls.load().unwrap_err().to_string();
+        assert!(error.contains("go together"), "{error}");
     }
 
     #[test]

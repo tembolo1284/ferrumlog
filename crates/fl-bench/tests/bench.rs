@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use fl_bench::{consume, produce, ConsumeOptions, Limit, ProduceOptions};
 use fl_client::{Client, ClientConfig, Error};
-use fl_server::{Config, Server};
+use fl_proto::testutil::TestCa;
+use fl_server::{Config, Server, TlsFlags};
 
 struct TempDir(PathBuf);
 
@@ -29,6 +30,10 @@ impl Drop for TempDir {
 }
 
 async fn start(dir: &TempDir) -> Server {
+    start_with(dir, TlsFlags::default()).await
+}
+
+async fn start_with(dir: &TempDir, tls: TlsFlags) -> Server {
     let config = Config {
         node_id: 1,
         data_dir: dir.0.clone(),
@@ -43,7 +48,7 @@ async fn start(dir: &TempDir) -> Server {
         unsafe_no_fsync: true,
         peers: Vec::new(),
         tick_ms: 20,
-        tls: Default::default(),
+        tls,
     };
     Server::start(config).await.unwrap()
 }
@@ -161,5 +166,43 @@ async fn an_unreachable_cluster_or_a_missing_topic_is_an_error() {
     let server = start(&dir).await;
     let result = consume(ConsumeOptions::new(client_for(&server), "nope")).await;
     assert!(matches!(result, Err(Error::Rejected(_))));
+    server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_with_tls_can_be_measured() {
+    let files = TempDir::new("tls-files");
+    let ca = TestCa::new("cluster");
+    let write = |name: &str, text: &str| {
+        let path = files.0.join(name);
+        std::fs::write(&path, text).unwrap();
+        Some(path)
+    };
+    let (cert, key) = ca.issue_pem(&["127.0.0.1"]);
+    let node_files = TlsFlags {
+        cert: write("node.pem", &cert),
+        key: write("node.key", &key),
+        ca: write("ca.pem", ca.pem()),
+    };
+    let dir = TempDir::new("tls");
+    let server = start_with(&dir, node_files).await;
+    let client = || {
+        let mut config = client_for(&server);
+        config.tls = Some(ca.issue(&["client.example"]));
+        config
+    };
+
+    // Every worker opens its own connection, and each one uses TLS.
+    let mut options = ProduceOptions::new(client(), "bench");
+    options.workers = 3;
+    options.limit = Limit::Requests(30);
+    let written = produce(options).await.unwrap();
+    assert_eq!((written.requests, written.errors), (30, 0));
+
+    let mut options = ConsumeOptions::new(client(), "bench");
+    options.workers = 2;
+    let read = consume(options).await.unwrap();
+    assert_eq!((read.records, read.errors), (60, 0));
+
     server.stop().await.unwrap();
 }

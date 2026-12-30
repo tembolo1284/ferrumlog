@@ -26,6 +26,7 @@ async fn main() -> ExitCode {
 async fn execute(cli: Cli) -> Result<(), CliError> {
     let mut config = ClientConfig::new(cli.endpoints);
     config.request_timeout = Duration::from_secs(cli.timeout.max(1));
+    config.tls = cli.tls.load()?;
     let client = Client::new(config)?;
 
     let stdin = io::stdin();

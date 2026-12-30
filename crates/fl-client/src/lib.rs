@@ -93,6 +93,8 @@
 mod client;
 mod config;
 mod error;
+#[cfg(feature = "flags")]
+mod flags;
 mod producer;
 mod subscribe;
 mod types;
@@ -102,6 +104,8 @@ pub use config::ClientConfig;
 pub use error::{Error, Result};
 pub use fl_proto::ProducerError;
 pub use fl_proto::{TlsError, TlsSettings};
+#[cfg(feature = "flags")]
+pub use flags::TlsFlags;
 pub use producer::Producer;
 pub use subscribe::Subscription;
 pub use types::{

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use fl_bench::{consume, produce, ConsumeOptions, Limit, ProduceOptions, Summary};
-use fl_client::ClientConfig;
+use fl_client::{ClientConfig, TlsFlags};
 
 /// Measures how fast a ferrumlog cluster takes writes and serves reads.
 #[derive(Parser, Debug)]
@@ -29,6 +29,10 @@ struct Cli {
     /// Print one line of JSON instead of a table.
     #[arg(long, global = true)]
     json: bool,
+
+    /// The TLS files, for a cluster that was started with TLS.
+    #[command(flatten)]
+    tls: TlsFlags,
 
     #[command(subcommand)]
     command: Command,
@@ -90,6 +94,13 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     let mut client = ClientConfig::new(cli.endpoints.clone());
     client.request_timeout = Duration::from_secs(cli.timeout.max(1));
+    client.tls = match cli.tls.load() {
+        Ok(tls) => tls,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let (name, title, result) = match cli.command {
         Command::Produce(args) => {
