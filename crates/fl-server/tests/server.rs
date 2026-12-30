@@ -53,6 +53,7 @@ fn config(dir: &Path) -> Config {
         unsafe_no_fsync: false,
         peers: Vec::new(),
         tick_ms: 20,
+        tls: Default::default(),
     }
 }
 

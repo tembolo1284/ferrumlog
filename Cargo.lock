@@ -1163,6 +1163,7 @@ dependencies = [
  "prost",
  "protoc-bin-vendored",
  "rcgen",
+ "rustls 0.23.46",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",

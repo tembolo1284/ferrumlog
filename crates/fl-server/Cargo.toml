@@ -27,3 +27,6 @@ axum = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+fl-proto = { workspace = true, features = ["testutil"] }

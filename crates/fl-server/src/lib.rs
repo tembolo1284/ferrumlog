@@ -19,11 +19,21 @@
 //!
 //! # Security
 //!
-//! There is no TLS and no authentication yet, for clients or between
-//! nodes. The defaults bind to loopback. If you listen on a public
-//! interface, restrict who can connect with a firewall or security group.
-//! In a cluster the same port carries the Raft protocol, so it must be
-//! open to the other members and to nothing else you do not trust.
+//! By default there is no TLS and no authentication, for clients or
+//! between nodes. The defaults bind to loopback. If you listen on a
+//! public interface, restrict who can connect with a firewall or security
+//! group. In a cluster the same port carries the Raft protocol, so it
+//! must be open to the other members and to nothing else you do not
+//! trust.
+//!
+//! Started with `--tls-cert`, `--tls-key` and `--tls-ca`, the gRPC port
+//! speaks only mutual TLS. A caller needs a certificate signed by the
+//! cluster's authority, and the node reaches its peers the same way. The
+//! Raft service also checks that a caller's certificate names the host
+//! of the member it claims to be, so a client certificate cannot speak
+//! Raft. The HTTP port for metrics and health checks stays plain. There
+//! are no permissions beyond this: any client certificate can read and
+//! write every topic.
 
 mod config;
 mod engine;
@@ -43,7 +53,7 @@ use tokio::task::JoinHandle;
 use tonic::transport::server::TcpIncoming;
 use tracing::{error, info, warn};
 
-pub use config::Config;
+pub use config::{Config, TlsFlags};
 pub use metrics::Metrics;
 pub use shutdown::Shutdown;
 
@@ -91,11 +101,19 @@ impl Server {
             return Err(format!("node id {} is not in --peers", config.node_id).into());
         }
         let peers = Arc::new(peers);
+        let tls = config.tls.load()?;
+        // Built before anything is started, so a problem with the TLS
+        // files or the peer addresses stops the node here.
+        let mut grpc_server = tonic::transport::Server::builder();
+        if let Some(tls) = &tls {
+            grpc_server = grpc_server.tls_config(tls.server())?;
+        }
         let (engine, writer) = Engine::open(
             &config,
             Arc::clone(&peers),
             Arc::clone(&metrics),
             shutdown.clone(),
+            tls.clone(),
         )
         .await?;
 
@@ -116,13 +134,19 @@ impl Server {
             advertise: config.advertised_addr(grpc_addr),
             peers: Arc::clone(&peers),
         };
-        let raft_service = RaftServer::new(RaftService::new(me, engine.raft_sink()))
+        let mut raft_service = RaftService::new(me, engine.raft_sink());
+        if tls.is_some() {
+            // Clients hold certificates from the same authority. Only a
+            // member may speak Raft.
+            raft_service = raft_service.with_members(&peers)?;
+        }
+        let raft_service = RaftServer::new(raft_service)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
         let grpc = {
             let shutdown = shutdown.clone();
             tokio::spawn(async move {
-                let result = tonic::transport::Server::builder()
+                let result = grpc_server
                     .add_service(LogServer::new(log_service))
                     .add_service(AdminServer::new(admin_service))
                     .add_service(raft_service)
@@ -158,6 +182,7 @@ impl Server {
             node_id = config.node_id,
             members = peers.len(),
             grpc = %grpc_addr,
+            tls = tls.is_some(),
             metrics = ?metrics_addr,
             data_dir = %config.data_dir.display(),
             "ferrumlog node started"

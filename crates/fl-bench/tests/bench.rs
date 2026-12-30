@@ -43,6 +43,7 @@ async fn start(dir: &TempDir) -> Server {
         unsafe_no_fsync: true,
         peers: Vec::new(),
         tick_ms: 20,
+        tls: Default::default(),
     };
     Server::start(config).await.unwrap()
 }

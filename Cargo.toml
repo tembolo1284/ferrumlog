@@ -30,6 +30,8 @@ protoc-bin-vendored = "3"
 # through tonic's TLS.
 rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 rustls-pki-types = "1"
+# Chooses the crypto backend for the TLS listener. Also already in the build.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # Makes throwaway certificates for the TLS tests. Never part of a release build.
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 

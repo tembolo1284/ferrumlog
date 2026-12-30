@@ -3,7 +3,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Args, Parser};
+use fl_proto::{TlsError, TlsSettings};
 
 /// Settings for one ferrumlog node.
 ///
@@ -74,6 +75,64 @@ pub struct Config {
     /// can then lose acknowledged records. For benchmarking only.
     #[arg(long, env = "FERRUMLOG_UNSAFE_NO_FSYNC")]
     pub unsafe_no_fsync: bool,
+
+    /// The TLS files. With all three, the gRPC port speaks only mutual TLS.
+    #[command(flatten)]
+    pub tls: TlsFlags,
+}
+
+/// Where a node finds its TLS files. Give all three or none.
+///
+/// With them, the gRPC port accepts only TLS connections from callers
+/// that present a certificate signed by the authority, and the node
+/// reaches its peers the same way. Without them, everything is in the
+/// clear. Every node of a cluster must agree.
+#[derive(Args, Clone, Debug, Default)]
+pub struct TlsFlags {
+    /// PEM file with this node's certificate. It must name the host this
+    /// node has in --peers. Needs --tls-key and --tls-ca.
+    #[arg(
+        long = "tls-cert",
+        env = "FERRUMLOG_TLS_CERT",
+        value_name = "FILE",
+        requires_all = ["key", "ca"]
+    )]
+    pub cert: Option<PathBuf>,
+
+    /// PEM file with the private key for --tls-cert.
+    #[arg(
+        long = "tls-key",
+        env = "FERRUMLOG_TLS_KEY",
+        value_name = "FILE",
+        requires_all = ["cert", "ca"]
+    )]
+    pub key: Option<PathBuf>,
+
+    /// PEM file with the certificate of the authority that signs every
+    /// node and every client of the cluster.
+    #[arg(
+        long = "tls-ca",
+        env = "FERRUMLOG_TLS_CA",
+        value_name = "FILE",
+        requires_all = ["cert", "key"]
+    )]
+    pub ca: Option<PathBuf>,
+}
+
+impl TlsFlags {
+    /// Reads the files. `None` means TLS is off.
+    ///
+    /// Fails if only some of the three are given, or if a file cannot be
+    /// read or does not hold what it should.
+    pub fn load(&self) -> Result<Option<TlsSettings>, TlsError> {
+        match (&self.cert, &self.key, &self.ca) {
+            (None, None, None) => Ok(None),
+            (Some(cert), Some(key), Some(ca)) => TlsSettings::load(cert, key, ca).map(Some),
+            _ => Err(TlsError::Invalid(
+                "--tls-cert, --tls-key and --tls-ca go together".to_owned(),
+            )),
+        }
+    }
 }
 
 impl Config {
@@ -103,6 +162,40 @@ mod tests {
         assert!(!config.unsafe_no_fsync);
         assert!(config.peers.is_empty());
         assert_eq!(config.tick_ms, 50);
+        assert!(config.tls.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_tls_flags_come_as_a_set() {
+        let all = [
+            "fl-server",
+            "--tls-cert",
+            "node.pem",
+            "--tls-key",
+            "node.key",
+            "--tls-ca",
+            "ca.pem",
+        ];
+        let config = Config::parse_from(all);
+        assert_eq!(config.tls.cert, Some(PathBuf::from("node.pem")));
+        assert_eq!(config.tls.key, Some(PathBuf::from("node.key")));
+        assert_eq!(config.tls.ca, Some(PathBuf::from("ca.pem")));
+        // The files do not exist, and the error says which one.
+        let error = config.tls.load().unwrap_err().to_string();
+        assert!(error.contains("node.pem"), "{error}");
+
+        // Any one or two of them is refused on the command line.
+        assert!(Config::try_parse_from(&all[..3]).is_err());
+        assert!(Config::try_parse_from(&all[..5]).is_err());
+        assert!(Config::try_parse_from(["fl-server", "--tls-ca", "ca.pem"]).is_err());
+
+        // And when the settings are built in code.
+        let some = TlsFlags {
+            cert: Some("node.pem".into()),
+            ..TlsFlags::default()
+        };
+        let error = some.load().unwrap_err().to_string();
+        assert!(error.contains("go together"), "{error}");
     }
 
     #[test]

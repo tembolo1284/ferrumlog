@@ -59,6 +59,7 @@ fn server_config(dir: &Path, listen: &str) -> Config {
         unsafe_no_fsync: false,
         peers: Vec::new(),
         tick_ms: 20,
+        tls: Default::default(),
     }
 }
 

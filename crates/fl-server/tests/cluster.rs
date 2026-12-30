@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fl_proto::redirect;
-use fl_proto::{pb, AdminClient, LogClient};
-use fl_server::{Config, Server};
-use tonic::transport::Channel;
+use fl_proto::testutil::TestCa;
+use fl_proto::{pb, AdminClient, LogClient, RaftClient, TlsSettings};
+use fl_server::{Config, Server, TlsFlags};
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tonic::Code;
 
 /// A scratch directory that is deleted when dropped.
@@ -105,20 +106,68 @@ fn stamped(
     }
 }
 
+/// What a cluster that runs over TLS needs: the authority, the files
+/// every node starts with, and a certificate for the test to call with.
+struct Secrets {
+    ca: TestCa,
+    files: TempDir,
+    flags: TlsFlags,
+    client: TlsSettings,
+}
+
+impl Secrets {
+    /// Every node listens on 127.0.0.1, so one certificate for that
+    /// address serves them all. The client's names no node.
+    fn new(tag: &str) -> Secrets {
+        let ca = TestCa::new("cluster");
+        let files = TempDir::new(tag);
+        let (cert, key) = ca.issue_pem(&["127.0.0.1"]);
+        let write = |name: &str, text: &str| {
+            let path = files.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            Some(path)
+        };
+        let flags = TlsFlags {
+            cert: write("node.pem", &cert),
+            key: write("node.key", &key),
+            ca: write("ca.pem", ca.pem()),
+        };
+        let client = ca.issue(&["client.example"]);
+        Secrets {
+            ca,
+            files,
+            flags,
+            client,
+        }
+    }
+}
+
 /// A cluster whose nodes can be stopped and started one at a time. Nodes
 /// are numbered from zero here and have ids from one.
 struct Cluster {
     dirs: Vec<TempDir>,
     addrs: Vec<SocketAddr>,
     servers: Vec<Option<Server>>,
+    /// Set if the cluster runs over TLS.
+    secrets: Option<Secrets>,
 }
 
 impl Cluster {
     async fn start(tag: &str, size: usize) -> Cluster {
+        Cluster::start_with(tag, size, None).await
+    }
+
+    /// The same cluster with TLS on, on every node.
+    async fn start_tls(tag: &str, size: usize) -> Cluster {
+        Cluster::start_with(tag, size, Some(Secrets::new(tag))).await
+    }
+
+    async fn start_with(tag: &str, size: usize, secrets: Option<Secrets>) -> Cluster {
         let mut cluster = Cluster {
             dirs: (0..size).map(|_| TempDir::new(tag)).collect(),
             addrs: (0..size).map(|_| free_addr()).collect(),
             servers: (0..size).map(|_| None).collect(),
+            secrets,
         };
         for node in 0..size {
             cluster.start_node(node).await;
@@ -146,6 +195,10 @@ impl Cluster {
             peers,
             // Short ticks, so elections take a fraction of a second.
             tick_ms: 20,
+            tls: match &self.secrets {
+                Some(secrets) => secrets.flags.clone(),
+                None => TlsFlags::default(),
+            },
         }
     }
 
@@ -173,16 +226,25 @@ impl Cluster {
             .collect()
     }
 
+    /// A connection to `node`, the way this cluster wants it: in the
+    /// clear, or over TLS with the test's client certificate.
+    async fn channel(&self, node: usize) -> Channel {
+        let endpoint = match &self.secrets {
+            Some(secrets) => Endpoint::from_shared(format!("https://{}", self.addrs[node]))
+                .unwrap()
+                .tls_config(secrets.client.client())
+                .unwrap(),
+            None => Endpoint::from_shared(format!("http://{}", self.addrs[node])).unwrap(),
+        };
+        endpoint.connect().await.unwrap()
+    }
+
     async fn log(&self, node: usize) -> LogClient<Channel> {
-        LogClient::connect(format!("http://{}", self.addrs[node]))
-            .await
-            .unwrap()
+        LogClient::new(self.channel(node).await)
     }
 
     async fn status(&self, node: usize) -> pb::StatusResponse {
-        let mut admin = AdminClient::connect(format!("http://{}", self.addrs[node]))
-            .await
-            .unwrap();
+        let mut admin = AdminClient::new(self.channel(node).await);
         admin
             .status(pb::StatusRequest {})
             .await
@@ -742,6 +804,7 @@ async fn a_node_missing_from_its_own_peer_list_refuses_to_start() {
         unsafe_no_fsync: false,
         peers: vec!["1=127.0.0.1:1".into(), "2=127.0.0.1:2".into()],
         tick_ms: 20,
+        tls: TlsFlags::default(),
     };
     let error = Server::start(config.clone()).await.err().unwrap();
     assert!(error.to_string().contains("not in --peers"), "{error}");
@@ -750,4 +813,125 @@ async fn a_node_missing_from_its_own_peer_list_refuses_to_start() {
     malformed.peers = vec!["nonsense".into()];
     let error = Server::start(malformed).await.err().unwrap();
     assert!(error.to_string().contains("id=host:port"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tls_cluster_replicates_and_survives_losing_its_leader() {
+    let mut cluster = Cluster::start_tls("tls", 3).await;
+    cluster.create("quotes").await;
+    cluster.produce("quotes", &["before"]).await;
+    for node in 0..3 {
+        cluster.caught_up(node).await;
+        assert_eq!(cluster.values(node, "quotes").await, ["before"]);
+    }
+
+    // The two that are left elect a new leader, over TLS like the rest.
+    let old_leader = cluster.leader().await;
+    cluster.stop_node(old_leader).await;
+    let new_leader = cluster.leader().await;
+    assert_ne!(new_leader, old_leader);
+    cluster.produce("quotes", &["during"]).await;
+
+    // The old leader comes back and catches up.
+    cluster.start_node(old_leader).await;
+    cluster.caught_up(old_leader).await;
+    assert_eq!(
+        cluster.values(old_leader, "quotes").await,
+        ["before", "during"]
+    );
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tls_node_turns_away_callers_it_cannot_trust() {
+    let mut cluster = Cluster::start_tls("tls-callers", 1).await;
+    let secrets = cluster.secrets.as_ref().unwrap();
+    let addr = cluster.addrs[0];
+    let status = |channel: Channel| async move {
+        let mut admin = AdminClient::new(channel);
+        admin.status(pb::StatusRequest {}).await
+    };
+    let over_tls = |tls: ClientTlsConfig| {
+        Endpoint::from_shared(format!("https://{addr}"))
+            .unwrap()
+            .tls_config(tls)
+            .unwrap()
+            .connect_lazy()
+    };
+    let trusts_the_cluster =
+        || ClientTlsConfig::new().ca_certificate(Certificate::from_pem(secrets.ca.pem()));
+
+    // A client with a certificate from the authority is served.
+    status(over_tls(secrets.client.client())).await.unwrap();
+
+    // In the clear, nobody is.
+    let plain = Endpoint::from_shared(format!("http://{addr}")).unwrap();
+    status(plain.connect_lazy()).await.unwrap_err();
+
+    // Nor without a certificate, nor with one from another authority.
+    status(over_tls(trusts_the_cluster())).await.unwrap_err();
+    let (cert, key) = TestCa::new("stranger").issue_pem(&["client.example"]);
+    let stranger = tonic::transport::Identity::from_pem(cert, key);
+    status(over_tls(trusts_the_cluster().identity(stranger)))
+        .await
+        .unwrap_err();
+
+    // The client's certificate does not let it speak Raft as node 1.
+    let mut raft = RaftClient::new(over_tls(secrets.client.client()));
+    let vote = pb::RequestVoteRequest {
+        term: 1_000,
+        candidate_id: 1,
+        last_log: None,
+    };
+    let refused = raft.request_vote(vote).await.unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+    // The node took no notice of the vote request.
+    assert!(cluster.status(0).await.term < 1_000);
+    cluster.stop_all().await;
+}
+
+#[tokio::test]
+async fn a_node_that_cannot_use_its_tls_files_refuses_to_start() {
+    let secrets = Secrets::new("tls-files");
+    let dir = TempDir::new("tls-files");
+    let config = |tls: TlsFlags| Config {
+        node_id: 1,
+        data_dir: dir.path().to_path_buf(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        advertise: None,
+        metrics_listen: "127.0.0.1:0".parse().unwrap(),
+        no_metrics: true,
+        segment_bytes: 64 << 20,
+        max_commit_batch: 256,
+        unsafe_no_fsync: false,
+        peers: Vec::new(),
+        tick_ms: 20,
+        tls,
+    };
+    let refused = |tls: TlsFlags| async {
+        let error = Server::start(config(tls)).await.err().unwrap();
+        error.to_string()
+    };
+
+    // A file that is not there.
+    let mut missing = secrets.flags.clone();
+    missing.key = Some(secrets.files.path().join("nope.key"));
+    let error = refused(missing).await;
+    assert!(error.contains("nope.key"), "{error}");
+
+    // The key and the certificate the wrong way round.
+    let mut swapped = secrets.flags.clone();
+    std::mem::swap(&mut swapped.cert, &mut swapped.key);
+    let error = refused(swapped).await;
+    assert!(error.contains("unusable TLS files"), "{error}");
+
+    // Only some of the three.
+    let mut partial = secrets.flags.clone();
+    partial.ca = None;
+    let error = refused(partial).await;
+    assert!(error.contains("go together"), "{error}");
+
+    // With all three in order, the same node starts.
+    let server = Server::start(config(secrets.flags.clone())).await.unwrap();
+    soon(server.stop()).await.unwrap();
 }

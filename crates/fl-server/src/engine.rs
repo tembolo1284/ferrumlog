@@ -54,6 +54,7 @@ use fl_broker::{Error, IdempotentProduce, TopicState};
 use fl_net::{PeerMap, ReplySink, RequestSink, SharedLog, Transport, TransportOptions};
 use fl_proto::producer_error::{self, ProducerError};
 use fl_proto::redirect::{self, LeaderHint};
+use fl_proto::TlsSettings;
 use fl_raft::{Node, ProposeError, Ready, Role};
 use fl_storage::{HardStateStore, Log, LogConfig, SyncPolicy};
 use fl_types::{Command, LogId, LogIndex, NodeId, Offset, Record, Term, Timestamp, TopicId};
@@ -202,6 +203,7 @@ impl Engine {
         peers: Arc<PeerMap>,
         metrics: Arc<Metrics>,
         shutdown: Shutdown,
+        tls: Option<TlsSettings>,
     ) -> Result<(Engine, WriterHandle), BoxError> {
         let me = NodeId::new(config.node_id);
         let dir = config.data_dir.clone();
@@ -232,7 +234,11 @@ impl Engine {
                 // A full queue drops the answer, like a lost packet.
                 let _ = inputs.try_send(Input::Reply(message));
             });
-            Transport::start(me, &peers, TransportOptions::default(), sink)
+            let options = TransportOptions::default();
+            match tls {
+                Some(tls) => Transport::start_tls(me, &peers, options, tls, sink),
+                None => Transport::start(me, &peers, options, sink),
+            }
         };
         spawn_ticker(inputs.clone(), Duration::from_millis(config.tick_ms.max(1)));
 
@@ -1003,9 +1009,10 @@ mod tests {
         let config = Config::parse_from(["fl-server", "--data-dir", dir.to_str().unwrap()]);
         let peers = Arc::new(PeerMap::single(NodeId::new(1), "unused"));
         let metrics = Arc::new(Metrics::default());
-        let (engine, handle) = Engine::open(&config, peers, Arc::clone(&metrics), Shutdown::new())
-            .await
-            .unwrap();
+        let (engine, handle) =
+            Engine::open(&config, peers, Arc::clone(&metrics), Shutdown::new(), None)
+                .await
+                .unwrap();
         (engine, handle, metrics, dir)
     }
 
@@ -1095,6 +1102,7 @@ mod tests {
             peers,
             Arc::new(Metrics::default()),
             Shutdown::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1166,6 +1174,7 @@ mod tests {
             peers,
             Arc::new(Metrics::default()),
             Shutdown::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1276,6 +1285,7 @@ mod tests {
             peers,
             Arc::new(Metrics::default()),
             Shutdown::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1409,6 +1419,7 @@ mod tests {
             peers,
             Arc::new(Metrics::default()),
             Shutdown::new(),
+            None,
         )
         .await;
         let error = result.err().expect("node 1 is not in the list").to_string();

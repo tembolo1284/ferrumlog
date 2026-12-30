@@ -305,6 +305,7 @@ async fn a_node_is_archived_while_running_and_restored_elsewhere() {
         unsafe_no_fsync: true,
         peers: Vec::new(),
         tick_ms: 20,
+        tls: Default::default(),
     };
 
     let server = Server::start(config(data.path())).await.unwrap();

@@ -81,7 +81,13 @@ impl TlsSettings {
 
     /// For the side that listens: present the certificate, and refuse any
     /// caller that has no certificate signed by the authority.
+    ///
+    /// The first call also makes ring the crypto backend of the process,
+    /// unless one is already chosen. A listener panics without a choice
+    /// when a build holds two backends, and the `s3` feature of `fl-tier`
+    /// brings in a second.
     pub fn server(&self) -> ServerTlsConfig {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         ServerTlsConfig::new()
             .identity(self.identity.clone())
             .client_ca_root(self.ca.clone())

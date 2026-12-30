@@ -17,6 +17,7 @@ testutil = ["dep:rcgen"]
 [dependencies]
 fl-types = { workspace = true }
 tonic = { workspace = true, features = ["tls-ring"] }
+rustls = { workspace = true }
 rcgen = { workspace = true, optional = true }
 tonic-prost = { workspace = true }
 prost = { workspace = true }

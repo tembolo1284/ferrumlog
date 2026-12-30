@@ -114,7 +114,10 @@ and catches up.
 
 What it does not do yet:
 
-- **No TLS and no authentication**, for clients or between nodes. The
+- **TLS is on the server only so far.** A node started with `--tls-cert`,
+  `--tls-key` and `--tls-ca` accepts only mutual TLS, from clients and
+  from its peers. The client library and `fl` cannot connect to such a
+  node yet. Without the flags there is no TLS and no authentication. The
   defaults bind to loopback. Do not expose the ports to the internet.
 - **Only a producer's writes are safe to send again.** A plain write that
   fails with "outcome unknown", for example because the leader changed
