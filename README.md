@@ -362,6 +362,11 @@ The image runs as an unprivileged user with uid 10001. If you mount a host
 directory instead of a named volume, give that user ownership of it first:
 `sudo chown 10001 /path/to/data`.
 
+Run with no arguments, the image is a single node. Anything after the
+image name goes to `fl-server`, so a cluster member takes `--node-id` and
+`--peers` as usual. `docker ps` shows the node as healthy once it is
+serving. The check asks `/healthz`, so it needs the metrics port.
+
 The `-p 127.0.0.1:...` form publishes the ports on loopback only. Drop the
 `127.0.0.1:` prefix to reach the node from another machine, and only do that
 behind a firewall that limits who can connect.

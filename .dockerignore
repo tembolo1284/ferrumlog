@@ -1,0 +1,7 @@
+# What `docker build` does not need to see.
+target
+.git
+data
+# The image brings its own toolchain. With this file in the build, rustup
+# would fetch another one.
+rust-toolchain.toml
