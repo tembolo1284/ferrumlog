@@ -36,6 +36,19 @@ pub enum Error {
         /// The last failure.
         status: Status,
     },
+    /// TLS could not be set up with any node that was tried. Nothing
+    /// was sent, so a write that fails this way was not written.
+    ///
+    /// The cause is a certificate, or TLS being on at one end only. It
+    /// does not pass with time, so the call is not retried and sending
+    /// it again is pointless until the cause is fixed. A
+    /// [`Producer`](crate::Producer) keeps its batch.
+    Tls {
+        /// The last node that was tried.
+        endpoint: String,
+        /// What that node or this client objected to.
+        reason: String,
+    },
     /// A reply was missing something the protocol requires.
     Protocol(&'static str),
     /// A [`Producer`](crate::Producer) was given a different batch for a
@@ -89,6 +102,9 @@ impl fmt::Display for Error {
                     "no node could complete the call after {attempts} {tries}: {}",
                     status.message()
                 )
+            }
+            Error::Tls { endpoint, reason } => {
+                write!(f, "TLS could not be set up with {endpoint}: {reason}")
             }
             Error::Protocol(reason) => write!(f, "malformed reply: {reason}"),
             Error::Unsettled { topic } => write!(
@@ -150,6 +166,28 @@ pub(crate) fn never_sent(status: &tonic::Status) -> bool {
         source = error.source();
     }
     false
+}
+
+/// Why TLS could not be set up, if that is why the call failed.
+///
+/// rustls reports every such failure as invalid data on the connection:
+/// a certificate this side does not accept, an alert from a node that
+/// does not accept ours, or an answer that is not TLS at all. Nothing
+/// else on a TLS connection is reported that way. In each case the node
+/// never saw the request.
+///
+/// Only meaningful for a client that has TLS settings.
+pub(crate) fn tls_failure(status: &tonic::Status) -> Option<String> {
+    let mut source = std::error::Error::source(status);
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::InvalidData {
+                return Some(io.to_string());
+            }
+        }
+        source = error.source();
+    }
+    None
 }
 
 #[cfg(test)]
@@ -232,5 +270,37 @@ mod tests {
             "an earlier batch for topic \"audit\" has not been answered"
         );
         assert_eq!(unsettled.code(), None);
+
+        let tls = Error::Tls {
+            endpoint: "https://a:7001".into(),
+            reason: "invalid peer certificate: UnknownIssuer".into(),
+        };
+        assert_eq!(
+            tls.to_string(),
+            "TLS could not be set up with https://a:7001: \
+             invalid peer certificate: UnknownIssuer"
+        );
+        assert_eq!(tls.code(), None);
+    }
+
+    #[test]
+    fn only_invalid_data_on_the_connection_is_a_tls_failure() {
+        use std::io::{Error as IoError, ErrorKind};
+        let wrapped = |kind: ErrorKind, text: &str| {
+            let mut status = Status::unknown("transport error");
+            status.set_source(std::sync::Arc::new(IoError::new(kind, text.to_owned())));
+            status
+        };
+        let alert = wrapped(ErrorKind::InvalidData, "received fatal alert: UnknownCA");
+        assert_eq!(
+            tls_failure(&alert).as_deref(),
+            Some("received fatal alert: UnknownCA")
+        );
+        assert_eq!(
+            tls_failure(&wrapped(ErrorKind::ConnectionRefused, "refused")),
+            None
+        );
+        assert_eq!(tls_failure(&wrapped(ErrorKind::BrokenPipe, "broken")), None);
+        assert_eq!(tls_failure(&Status::unavailable("no source")), None);
     }
 }

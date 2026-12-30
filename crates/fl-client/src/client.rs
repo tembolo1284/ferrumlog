@@ -12,7 +12,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Status, Streaming};
 
 use crate::config::{normalize, ClientConfig};
-use crate::error::{is_transient, never_sent, Error, Result};
+use crate::error::{is_transient, never_sent, tls_failure, Error, Result};
 use crate::producer::Producer;
 use crate::subscribe::Subscription;
 use crate::types::{
@@ -75,7 +75,7 @@ impl Client {
         }
         let mut list: Vec<Node> = Vec::with_capacity(config.endpoints.len());
         for endpoint in &config.endpoints {
-            let url = normalize(endpoint)?;
+            let url = normalize(endpoint, config.tls.is_some())?;
             if list.iter().all(|node| node.url != url) {
                 let channel = open_channel(&config, &url)?;
                 list.push(Node { url, channel });
@@ -275,7 +275,7 @@ impl Client {
     /// Asks one specific node for its status, with no retries and no
     /// failover. Use it to look at every node in turn.
     pub async fn status_of(&self, endpoint: &str) -> Result<NodeStatus> {
-        let url = normalize(endpoint)?;
+        let url = normalize(endpoint, self.inner.config.tls.is_some())?;
         let known = {
             let nodes = self.nodes();
             nodes
@@ -297,11 +297,17 @@ impl Client {
         };
         match result {
             Ok(reply) => Ok(NodeStatus::from_wire(url, reply.into_inner())),
-            Err(status) if is_transient(status.code()) => Err(Error::Unavailable {
-                attempts: 1,
-                status,
-            }),
-            Err(status) => Err(Error::Rejected(status)),
+            Err(status) => match self.tls_failure(&status) {
+                Some(reason) => Err(Error::Tls {
+                    endpoint: url,
+                    reason,
+                }),
+                None if is_transient(status.code()) => Err(Error::Unavailable {
+                    attempts: 1,
+                    status,
+                }),
+                None => Err(Error::Rejected(status)),
+            },
         }
     }
 
@@ -348,6 +354,8 @@ impl Client {
         let mut attempts = 0u32;
         // The node that most recently could not be reached at all.
         let mut unreachable: Option<String> = None;
+        // How many times TLS could not be set up with a node.
+        let mut tls_failures = 0usize;
         loop {
             let (url, channel) = self.current();
             attempts += 1;
@@ -359,6 +367,21 @@ impl Client {
 
             // Decide whether another try makes sense, and against whom.
             let mut wait = config.backoff(attempts);
+            if let Some(reason) = self.tls_failure(&status) {
+                // The node never saw the request, so asking another one
+                // is safe even for a write. Waiting would change nothing,
+                // though: once as many nodes as the client knows have
+                // turned it away, the caller is told why.
+                self.rotate(&url);
+                tls_failures += 1;
+                if tls_failures >= self.nodes().list.len() || attempts > config.max_retries {
+                    return Err(Error::Tls {
+                        endpoint: url,
+                        reason,
+                    });
+                }
+                continue;
+            }
             if redirect::is_not_leader(&status) {
                 // The node did nothing with the request, so trying again
                 // elsewhere is always safe.
@@ -405,6 +428,13 @@ impl Client {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Why TLS could not be set up, if that is why a call failed. Always
+    /// `None` for a client that talks in the clear.
+    fn tls_failure(&self, status: &Status) -> Option<String> {
+        self.inner.config.tls.as_ref()?;
+        tls_failure(status)
+    }
+
     fn current(&self) -> (String, Channel) {
         let nodes = self.nodes();
         let node = &nodes.list[nodes.current];
@@ -423,7 +453,7 @@ impl Client {
     /// Makes `addr` the node calls go to first, adding it to the list if it
     /// is new. Returns false if the address cannot be used.
     fn prefer(&self, addr: &str) -> bool {
-        let Ok(url) = normalize(addr) else {
+        let Ok(url) = normalize(addr, self.inner.config.tls.is_some()) else {
             return false;
         };
         let mut nodes = self.nodes();
@@ -443,10 +473,16 @@ impl Client {
 /// Builds a channel that connects on first use and reconnects by itself
 /// after a failure.
 fn open_channel(config: &ClientConfig, url: &str) -> Result<Channel> {
-    let endpoint = Endpoint::from_shared(url.to_owned()).map_err(|e| Error::InvalidEndpoint {
+    let invalid = |reason: String| Error::InvalidEndpoint {
         endpoint: url.to_owned(),
-        reason: e.to_string(),
-    })?;
+        reason,
+    };
+    let mut endpoint = Endpoint::from_shared(url.to_owned()).map_err(|e| invalid(e.to_string()))?;
+    if let Some(tls) = &config.tls {
+        endpoint = endpoint
+            .tls_config(tls.client())
+            .map_err(|e| invalid(e.to_string()))?;
+    }
     Ok(endpoint
         .connect_timeout(config.connect_timeout)
         .tcp_nodelay(true)

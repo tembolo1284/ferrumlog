@@ -16,5 +16,6 @@ tokio = { workspace = true }
 tonic = { workspace = true }
 
 [dev-dependencies]
+fl-proto = { workspace = true, features = ["testutil"] }
 fl-server = { workspace = true }
 tokio-stream = { workspace = true }

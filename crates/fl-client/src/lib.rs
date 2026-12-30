@@ -44,6 +44,34 @@
 //! two calls underneath, for a caller that keeps the id, the epoch and
 //! the sequences itself.
 //!
+//! # TLS
+//!
+//! A cluster started with the `--tls-*` flags accepts only mutual TLS.
+//! Give the client its own certificate and key and the certificate of
+//! the cluster's authority, in [`ClientConfig::tls`]:
+//!
+//! ```no_run
+//! use std::path::Path;
+//! use fl_client::{Client, ClientConfig, TlsSettings};
+//!
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut config = ClientConfig::new(["node-1.internal:7001"]);
+//! config.tls = Some(TlsSettings::load(
+//!     Path::new("client.pem"),
+//!     Path::new("client.key"),
+//!     Path::new("ca.pem"),
+//! )?);
+//! let client = Client::connect(config).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Every connection then uses TLS, the ones a redirect leads to
+//! included, and a node is talked to only if its certificate names the
+//! host in its address. If TLS cannot be set up, the call fails with
+//! [`Error::Tls`] and is not retried, because a wrong certificate does
+//! not get better with time.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -73,6 +101,7 @@ pub use client::Client;
 pub use config::ClientConfig;
 pub use error::{Error, Result};
 pub use fl_proto::ProducerError;
+pub use fl_proto::{TlsError, TlsSettings};
 pub use producer::Producer;
 pub use subscribe::Subscription;
 pub use types::{

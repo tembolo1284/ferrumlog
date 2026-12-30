@@ -10,11 +10,13 @@ use std::time::Duration;
 
 use fl_client::{
     Client, ClientConfig, ConsumedRecord, Error, FetchOptions, Role, StartAt, Subscription,
+    TlsSettings,
 };
 use fl_proto::pb;
 use fl_proto::redirect::{self, LeaderHint};
+use fl_proto::testutil::TestCa;
 use fl_proto::LogServer;
-use fl_server::{Config, Server};
+use fl_server::{Config, Server, TlsFlags};
 use fl_types::{NodeId, Offset, Record, TopicId};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::ReceiverStream;
@@ -1107,6 +1109,236 @@ async fn the_client_finds_the_leader_and_follows_a_failover() {
     let status = soon(client.status()).await.unwrap();
     assert_ne!(status.leader_id, Some(NodeId::new(leader as u64 + 1)));
     for server in servers.into_iter().flatten() {
+        soon(server.stop()).await.unwrap();
+    }
+}
+
+/// What a cluster that runs over TLS needs: the authority and the files
+/// every node starts with. Every node listens on 127.0.0.1, so one
+/// certificate for that address serves them all.
+struct Secrets {
+    ca: TestCa,
+    flags: TlsFlags,
+    _files: TempDir,
+}
+
+impl Secrets {
+    fn new(tag: &str) -> Secrets {
+        let ca = TestCa::new("cluster");
+        let files = TempDir::new(tag);
+        let (cert, key) = ca.issue_pem(&["127.0.0.1"]);
+        let write = |name: &str, text: &str| {
+            let path = files.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            Some(path)
+        };
+        let flags = TlsFlags {
+            cert: write("node.pem", &cert),
+            key: write("node.key", &key),
+            ca: write("ca.pem", ca.pem()),
+        };
+        Secrets {
+            ca,
+            flags,
+            _files: files,
+        }
+    }
+
+    /// A certificate for a client. It names no node.
+    fn client(&self) -> TlsSettings {
+        self.ca.issue(&["client.example"])
+    }
+
+    async fn start_node(&self, dir: &TempDir) -> Server {
+        let mut config = server_config(dir.path(), "127.0.0.1:0");
+        config.tls = self.flags.clone();
+        Server::start(config).await.unwrap()
+    }
+}
+
+/// `fast`, with TLS settings.
+fn fast_tls<I, S>(endpoints: I, tls: TlsSettings) -> ClientConfig
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut config = fast(endpoints);
+    config.tls = Some(tls);
+    config
+}
+
+#[tokio::test]
+async fn round_trip_over_tls() {
+    let secrets = Secrets::new("tls");
+    let dir = TempDir::new("tls");
+    let server = secrets.start_node(&dir).await;
+    let addr = server.grpc_addr().to_string();
+
+    let config = fast_tls([addr.clone()], secrets.client());
+    let client = soon(Client::connect(config)).await.unwrap();
+    assert_eq!(client.endpoints(), [format!("https://{addr}")]);
+
+    soon(client.create_topic("quotes")).await.unwrap();
+    soon(client.produce("quotes", records(&["a", "b"])))
+        .await
+        .unwrap();
+    let mut producer = soon(client.producer("desk")).await.unwrap();
+    let once = soon(producer.send("quotes", records(&["c"])))
+        .await
+        .unwrap();
+    assert_eq!(once.base_offset, Offset::new(2));
+
+    let mut subscription = soon(client.subscribe("quotes", StartAt::Earliest))
+        .await
+        .unwrap();
+    let got = take(&mut subscription, 3).await;
+    assert_eq!(summary(&got), ["0=a", "1=b", "2=c"]);
+    soon(server.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_scheme_must_agree_with_the_tls_setting() {
+    let secrets = Secrets::new("tls-scheme");
+    let refused = |config: ClientConfig| match Client::new(config) {
+        Err(Error::InvalidEndpoint { reason, .. }) => reason,
+        Err(other) => panic!("unexpected error: {other}"),
+        Ok(_) => panic!("the endpoint was accepted"),
+    };
+    let reason = refused(fast_tls(["http://127.0.0.1:7001"], secrets.client()));
+    assert!(reason.contains("plain http"), "{reason}");
+    let reason = refused(fast(["https://127.0.0.1:7001"]));
+    assert!(reason.contains("no TLS settings"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_certificate_that_is_not_accepted_is_a_tls_error() {
+    let secrets = Secrets::new("tls-refused");
+    let dir = TempDir::new("tls-refused");
+    let server = secrets.start_node(&dir).await;
+    let addr = server.grpc_addr().to_string();
+    let good = Client::new(fast_tls([addr.clone()], secrets.client())).unwrap();
+    soon(good.create_topic("quotes")).await.unwrap();
+    let tls_error = |error: Error| match error {
+        Error::Tls { endpoint, reason } => {
+            assert_eq!(endpoint, format!("https://{addr}"));
+            reason
+        }
+        other => panic!("not a TLS error: {other:?}"),
+    };
+
+    // The client trusts another authority, so it turns the node away.
+    let stranger = TestCa::new("stranger");
+    let client = Client::new(fast_tls(
+        [addr.clone()],
+        stranger.issue(&["client.example"]),
+    ));
+    let client = client.unwrap();
+    let reason = tls_error(soon(client.status()).await.unwrap_err());
+    assert!(reason.contains("certificate"), "{reason}");
+
+    // The client trusts the cluster, but its own certificate comes from
+    // another authority, so the node turns the client away. A write
+    // fails the same way: it was not sent, and it is not "unknown".
+    let (cert, key) = stranger.issue_pem(&["client.example"]);
+    let mixed = TlsSettings::from_pem(cert, key, secrets.ca.pem()).unwrap();
+    let client = Client::new(fast_tls([addr.clone()], mixed)).unwrap();
+    let reason = tls_error(soon(client.status()).await.unwrap_err());
+    assert!(reason.contains("alert"), "{reason}");
+    let write = soon(client.produce("quotes", records(&["x"]))).await;
+    tls_error(write.unwrap_err());
+    tls_error(soon(client.status_of(&addr)).await.unwrap_err());
+
+    // Nothing was written by any of that.
+    let batch = soon(good.fetch("quotes", Offset::ZERO, FetchOptions::default()))
+        .await
+        .unwrap();
+    assert!(batch.records.is_empty());
+
+    // A client with no TLS settings cannot tell what is wrong. To it the
+    // node is one that does not answer.
+    let plain = Client::new(fast([addr.clone()])).unwrap();
+    let error = soon(plain.status()).await.unwrap_err();
+    assert!(matches!(error, Error::Unavailable { .. }), "{error:?}");
+    soon(server.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_node_tls_fails_with_is_passed_over_even_for_a_write() {
+    let secrets = Secrets::new("tls-mixed");
+    let (plain_dir, tls_dir) = (TempDir::new("tls-mixed"), TempDir::new("tls-mixed"));
+    // The first address is a node that does not speak TLS at all.
+    let plain = start_server(&plain_dir).await;
+    let server = secrets.start_node(&tls_dir).await;
+    let endpoints = [
+        plain.grpc_addr().to_string(),
+        server.grpc_addr().to_string(),
+    ];
+
+    let setup = Client::new(fast_tls([endpoints[1].clone()], secrets.client())).unwrap();
+    soon(setup.create_topic("quotes")).await.unwrap();
+
+    // The first thing this client does is a write, and it goes to the
+    // first node. Writes are not retried here. Moving on is still safe,
+    // because that node never saw the request.
+    let client = Client::new(fast_tls(endpoints, secrets.client())).unwrap();
+    let produced = soon(client.produce("quotes", records(&["a"])))
+        .await
+        .unwrap();
+    assert_eq!(produced.base_offset, Offset::new(0));
+    let status = soon(client.status()).await.unwrap();
+    assert_eq!(status.endpoint, format!("https://{}", server.grpc_addr()));
+
+    soon(plain.stop()).await.unwrap();
+    soon(server.stop()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_is_followed_over_tls() {
+    let secrets = Secrets::new("tls-cluster");
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new("tls-cluster")).collect();
+    let addrs: Vec<SocketAddr> = (0..3).map(|_| free_addr()).collect();
+    let peers: Vec<String> = addrs
+        .iter()
+        .enumerate()
+        .map(|(index, addr)| format!("{}={addr}", index + 1))
+        .collect();
+    let mut servers = Vec::new();
+    for node in 0..3 {
+        let mut config = server_config(dirs[node].path(), &addrs[node].to_string());
+        config.node_id = node as u64 + 1;
+        config.peers = peers.clone();
+        config.tls = secrets.flags.clone();
+        servers.push(Server::start(config).await.unwrap());
+    }
+
+    // A client that knows all three finds the leader.
+    let mut config = fast_tls(addrs.iter().map(SocketAddr::to_string), secrets.client());
+    config.max_retries = 40;
+    let all = Client::new(config).unwrap();
+    soon(all.create_topic("quotes")).await.unwrap();
+    let mut leader = None;
+    for addr in &addrs {
+        let status = soon(all.status_of(&addr.to_string())).await.unwrap();
+        if status.role == Role::Leader {
+            leader = Some(*addr);
+        }
+    }
+    let leader = leader.expect("some node leads");
+    let follower = addrs.iter().find(|addr| **addr != leader).unwrap();
+
+    // A client that knows only a follower is sent to the leader. The
+    // hint is a bare address, and the client reaches it over TLS.
+    let mut config = fast_tls([follower.to_string()], secrets.client());
+    config.max_retries = 40;
+    let client = Client::new(config).unwrap();
+    soon(client.produce("quotes", records(&["a"])))
+        .await
+        .unwrap();
+    assert_eq!(
+        client.endpoints(),
+        [format!("https://{leader}"), format!("https://{follower}")]
+    );
+    for server in servers {
         soon(server.stop()).await.unwrap();
     }
 }
