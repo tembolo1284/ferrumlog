@@ -31,9 +31,11 @@
 //! cluster's authority, and the node reaches its peers the same way. The
 //! Raft service also checks that a caller's certificate names the host
 //! of the member it claims to be, so a client certificate cannot speak
-//! Raft. The HTTP port for metrics and health checks stays plain. There
-//! are no permissions beyond this: any client certificate can read and
-//! write every topic.
+//! Raft. A node whose own certificate does not name its host in
+//! `--peers` refuses to start, because no member would listen to it. The
+//! HTTP port for metrics and health checks stays plain. There are no
+//! permissions beyond this: any client certificate can read and write
+//! every topic.
 
 mod config;
 mod engine;
@@ -102,6 +104,20 @@ impl Server {
         }
         let peers = Arc::new(peers);
         let tls = config.tls.load()?;
+        if let (Some(tls), false) = (&tls, config.peers.is_empty()) {
+            // The other members take this node's Raft requests only from
+            // a certificate that names its host in `--peers`. Without
+            // that name the node would start and never be heard.
+            let host = peers.host(me).unwrap_or_default();
+            if !tls.names(host) {
+                return Err(format!(
+                    "the certificate in --tls-cert does not name {host:?}, \
+                     the host of node {} in --peers",
+                    config.node_id
+                )
+                .into());
+            }
+        }
         // Built before anything is started, so a problem with the TLS
         // files or the peer addresses stops the node here.
         let mut grpc_server = tonic::transport::Server::builder();

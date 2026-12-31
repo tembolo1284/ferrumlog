@@ -891,6 +891,51 @@ async fn a_tls_node_turns_away_callers_it_cannot_trust() {
 }
 
 #[tokio::test]
+async fn a_node_whose_certificate_names_another_host_refuses_to_start() {
+    let secrets = Secrets::new("tls-own-name");
+    let dir = TempDir::new("tls-own-name");
+    // A certificate from the right authority, for a host that is not
+    // the one this node has in the peer list.
+    let (cert, key) = secrets.ca.issue_pem(&["elsewhere.example"]);
+    let write = |name: &str, text: &str| {
+        let path = secrets.files.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        Some(path)
+    };
+    let mut flags = secrets.flags.clone();
+    flags.cert = write("elsewhere.pem", &cert);
+    flags.key = write("elsewhere.key", &key);
+    let config = |peers: Vec<String>, tls: TlsFlags| Config {
+        node_id: 1,
+        data_dir: dir.path().to_path_buf(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        advertise: None,
+        metrics_listen: "127.0.0.1:0".parse().unwrap(),
+        no_metrics: true,
+        segment_bytes: 64 << 20,
+        max_commit_batch: 256,
+        unsafe_no_fsync: false,
+        peers,
+        tick_ms: 20,
+        tls,
+    };
+    let peers = || vec!["1=127.0.0.1:20999".to_owned()];
+
+    let refused = Server::start(config(peers(), flags.clone())).await;
+    let error = refused.err().unwrap().to_string();
+    assert!(error.contains("does not name \"127.0.0.1\""), "{error}");
+    assert!(error.contains("node 1 in --peers"), "{error}");
+
+    // With a certificate for that host, the same node starts.
+    let server = Server::start(config(peers(), secrets.flags.clone()));
+    soon(server.await.unwrap().stop()).await.unwrap();
+
+    // A node with no peer list has no name to live up to.
+    let server = Server::start(config(Vec::new(), flags));
+    soon(server.await.unwrap().stop()).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_node_that_cannot_use_its_tls_files_refuses_to_start() {
     let secrets = Secrets::new("tls-files");
     let dir = TempDir::new("tls-files");

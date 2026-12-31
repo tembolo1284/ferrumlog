@@ -13,8 +13,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rustls::client::verify_server_name;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::server::ParsedCertificate;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, ServerTlsConfig};
 
 /// One party's certificate and key, and the authority it trusts.
@@ -25,6 +27,8 @@ use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, ServerT
 pub struct TlsSettings {
     identity: Identity,
     ca: Certificate,
+    /// This party's own certificate, to read its names from.
+    own: CertificateDer<'static>,
     /// The same three, for a connection that is not made through tonic.
     rustls: Arc<rustls::ClientConfig>,
 }
@@ -51,9 +55,15 @@ impl TlsSettings {
         if !holds(ca, "CERTIFICATE-----") {
             return Err(invalid("the CA file holds no certificate"));
         }
+        // A file may hold a chain. The first certificate is the party's.
+        let own = CertificateDer::pem_slice_iter(cert)
+            .next()
+            .and_then(Result::ok)
+            .ok_or_else(|| invalid("the certificate cannot be read"))?;
         let settings = TlsSettings {
             identity: Identity::from_pem(cert, key),
             ca: Certificate::from_pem(ca),
+            own,
             rustls: Arc::new(rustls_client(cert, key, ca).map_err(|e| invalid(&e))?),
         };
         // Building a connector parses all three, so a damaged file is
@@ -74,6 +84,20 @@ impl TlsSettings {
             })
         };
         TlsSettings::from_pem(read(cert)?, read(key)?, read(ca)?)
+    }
+
+    /// True if this party's own certificate names `host`, which is a
+    /// DNS name or an IP address.
+    ///
+    /// A node's certificate has to name the host its peers know it by,
+    /// because they check. This lets the node check first.
+    pub fn names(&self, host: &str) -> bool {
+        let Ok(name) = ServerName::try_from(host) else {
+            return false;
+        };
+        ParsedCertificate::try_from(&self.own)
+            .and_then(|cert| verify_server_name(&cert, &name))
+            .is_ok()
     }
 
     /// For the side that opens a connection: present the certificate, and
@@ -247,6 +271,19 @@ mod tests {
         let (_, other_key) = ca.issue_pem(&["127.0.0.1"]);
         let error = TlsSettings::from_pem(&cert, &other_key, ca.pem()).unwrap_err();
         assert!(matches!(error, TlsError::Invalid(_)), "{error}");
+    }
+
+    #[test]
+    fn settings_know_the_names_in_their_certificate() {
+        let ca = TestCa::new("test ca");
+        let settings = ca.issue(&["node1.example", "10.0.0.5"]);
+        assert!(settings.names("node1.example"));
+        assert!(settings.names("10.0.0.5"));
+        assert!(!settings.names("node2.example"));
+        assert!(!settings.names("10.0.0.6"));
+        // Not names a certificate could carry.
+        assert!(!settings.names(""));
+        assert!(!settings.names("not a host"));
     }
 
     #[test]

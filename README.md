@@ -359,8 +359,8 @@ three flags go together. Every node and every client of a cluster uses
 them, or none does: plain text and TLS do not mix.
 
 One private authority signs every certificate. A node's certificate must
-name the host in that node's `--peers` entry, because the other nodes
-check it. With OpenSSL 3:
+name the host in that node's `--peers` entry. The other nodes check it,
+and the node itself refuses to start without it. With OpenSSL 3:
 
 ```bash
 mkdir -p ~/ferrumlog-certs && cd ~/ferrumlog-certs
