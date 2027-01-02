@@ -739,30 +739,66 @@ async fn a_batch_sent_again_after_a_full_restart_is_written_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_writers_all_land_exactly_once() {
+    let mut cluster = Cluster::start("concurrent", 3).await;
+    // The race needs one leader from start to finish. A plain write that
+    // meets a change of leader has an unknown outcome, and then there is
+    // nothing to say about "exactly once". A disk that stalls for longer
+    // than an election timeout deposes a healthy leader, so a round that
+    // loses its leader is run again on a fresh topic.
+    let mut round = 1;
+    while !writers_race(&cluster, &format!("quotes-{round}")).await {
+        assert!(round < 5, "the leader changed in {round} rounds running");
+        round += 1;
+    }
+    cluster.stop_all().await;
+}
+
+/// One round of concurrent writers on `topic`, all through one leader.
+/// Checks that every record landed once, in each writer's order, on every
+/// node. Returns false, having checked nothing, if the leader changed
+/// while the writers were at work.
+async fn writers_race(cluster: &Cluster, topic: &str) -> bool {
     const WRITERS: usize = 8;
     const EACH: usize = 25;
 
-    let mut cluster = Cluster::start("concurrent", 3).await;
-    cluster.create("quotes").await;
+    cluster.create(topic).await;
     let leader = cluster.leader().await;
     // Make sure the leader is taking writes before the race starts.
-    cluster.produce("quotes", &["first"]).await;
+    cluster.produce(topic, &["first"]).await;
 
     let mut tasks = Vec::new();
     for writer in 0..WRITERS {
         let mut client = cluster.log(leader).await;
+        let topic = topic.to_owned();
         tasks.push(tokio::spawn(async move {
             for sequence in 0..EACH {
                 let request = pb::ProduceRequest {
-                    topic: "quotes".into(),
+                    topic: topic.clone(),
                     records: vec![record(&format!("w{writer}-{sequence}"))],
                 };
-                client.produce(request).await.unwrap();
+                client.produce(request).await?;
             }
+            Ok::<(), tonic::Status>(())
         }));
     }
+    let mut leader_changed = false;
     for task in tasks {
-        soon(task).await.unwrap();
+        match soon(task).await.unwrap() {
+            Ok(()) => {}
+            // The two answers of a node that stopped leading: to a write
+            // it had not taken yet, and to one it could not confirm.
+            Err(status) if redirect::is_not_leader(&status) => leader_changed = true,
+            Err(status)
+                if status.code() == Code::Unavailable
+                    && status.message().contains("leadership changed") =>
+            {
+                leader_changed = true;
+            }
+            Err(status) => panic!("a write failed: {status}"),
+        }
+    }
+    if leader_changed {
+        return false;
     }
 
     let mut expected: Vec<String> = (0..WRITERS)
@@ -772,7 +808,7 @@ async fn concurrent_writers_all_land_exactly_once() {
     expected.sort();
     for node in 0..3 {
         cluster.caught_up(node).await;
-        let mut values = cluster.values(node, "quotes").await;
+        let mut values = cluster.values(node, topic).await;
         // Each writer's records are in the order it sent them.
         for writer in 0..WRITERS {
             let prefix = format!("w{writer}-");
@@ -786,7 +822,7 @@ async fn concurrent_writers_all_land_exactly_once() {
         values.sort();
         assert_eq!(values, expected, "node {node}");
     }
-    cluster.stop_all().await;
+    true
 }
 
 #[tokio::test]
